@@ -1,0 +1,425 @@
+{
+  "info": {
+    "name": "Atlas Local",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json",
+    "description": "Open http://127.0.0.1:5001/auth/github/start?client=postman in your browser. Append &access=private for private repositories. Paste the one-time code into loginCode and send this request within 90 seconds. Then list, import, deploy and poll. The local sample login uses a separate identity."
+  },
+  "item": [
+    {
+      "name": "Check OAuth configuration",
+      "request": {
+        "method": "GET",
+        "url": "{{base}}/auth/github/status",
+        "description": "Open http://127.0.0.1:5001/auth/github/start?client=postman in your browser. Append &access=private for private repositories. Paste the one-time code into loginCode and send this request within 90 seconds."
+      }
+    },
+    {
+      "name": "Exchange GitHub sign-in code",
+      "request": {
+        "method": "POST",
+        "url": "{{base}}/auth/github/exchange",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"code\": \"{{loginCode}}\"\n}"
+        },
+        "description": "Open http://127.0.0.1:5001/auth/github/start?client=postman in your browser. Append &access=private for private repositories. Paste the one-time code into loginCode and send this request within 90 seconds."
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "if (pm.response.code < 300) {",
+              "  pm.environment.set(\"session\", pm.response.json().token);",
+              "  pm.environment.unset(\"loginCode\");",
+              "}"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "GitHub repositories",
+      "request": {
+        "method": "GET",
+        "url": "{{base}}/github/repos?page={{page}}",
+        "header": [
+          {
+            "key": "Authorization",
+            "value": "Bearer {{session}}"
+          }
+        ]
+      }
+    },
+    {
+      "name": "Import GitHub repository",
+      "request": {
+        "method": "POST",
+        "url": "{{base}}/github/import",
+        "header": [
+          {
+            "key": "Authorization",
+            "value": "Bearer {{session}}"
+          },
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"slug\": \"{{slug}}\",\n  \"repository\": \"{{repository}}\",\n  \"ref\": \"{{ref}}\"\n}"
+        }
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "if (pm.response.code === 201) pm.environment.set(\"commit\",pm.response.json().github.sha);"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Deploy",
+      "request": {
+        "method": "POST",
+        "url": "{{base}}/projects/{{slug}}/deployments",
+        "header": [
+          {
+            "key": "Authorization",
+            "value": "Bearer {{session}}"
+          },
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"healthPath\": \"/\"\n}"
+        }
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "if (pm.response.code < 300) {",
+              "  pm.environment.set(\"deploymentId\", pm.response.json().id);",
+              "}"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Check deployment",
+      "request": {
+        "method": "GET",
+        "url": "{{base}}/deployments/{{deploymentId}}",
+        "header": [
+          {
+            "key": "Authorization",
+            "value": "Bearer {{session}}"
+          }
+        ]
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "if (pm.response.code === 200) {",
+              "  const deployment = pm.response.json();",
+              "  pm.test(\"Deployment has not failed\", () => pm.expect(deployment.status, deployment.error).not.to.eql(\"FAILED\"));",
+              "  if (deployment.status === \"RUNNING\") pm.environment.set(\"appUrl\", deployment.url);",
+              "}"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "History",
+      "request": {
+        "method": "GET",
+        "url": "{{base}}/projects/{{slug}}/deployments",
+        "header": [
+          {
+            "key": "Authorization",
+            "value": "Bearer {{session}}"
+          }
+        ]
+      }
+    },
+    {
+      "name": "List projects",
+      "request": {
+        "method": "GET",
+        "url": "{{base}}/projects",
+        "header": [
+          {
+            "key": "Authorization",
+            "value": "Bearer {{session}}"
+          }
+        ]
+      }
+    },
+    {
+      "name": "Add free custom domain (mock)",
+      "request": {
+        "method": "POST",
+        "url": "{{base}}/projects/{{slug}}/domains",
+        "header": [
+          {
+            "key": "Authorization",
+            "value": "Bearer {{session}}"
+          },
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"hostname\": \"{{hostname}}\"\n}"
+        }
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "if (pm.response.code < 300) {",
+              "  pm.environment.set(\"domainId\", pm.response.json().id);",
+              "  pm.environment.set(\"verification\", pm.response.json().verificationToken);",
+              "}"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Verify (mock)",
+      "request": {
+        "method": "POST",
+        "url": "{{base}}/projects/{{slug}}/domains/{{domainId}}/verify",
+        "header": [
+          {
+            "key": "Authorization",
+            "value": "Bearer {{session}}"
+          },
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"token\": \"{{verification}}\"\n}"
+        }
+      }
+    },
+    {
+      "name": "Activate (simulation only)",
+      "request": {
+        "method": "POST",
+        "url": "{{base}}/projects/{{slug}}/domains/{{domainId}}/simulate-activation",
+        "header": [
+          {
+            "key": "Authorization",
+            "value": "Bearer {{session}}"
+          },
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{}"
+        }
+      }
+    },
+    {
+      "name": "List domains",
+      "request": {
+        "method": "GET",
+        "url": "{{base}}/projects/{{slug}}/domains",
+        "header": [
+          {
+            "key": "Authorization",
+            "value": "Bearer {{session}}"
+          }
+        ]
+      }
+    },
+    {
+      "name": "Detach domain",
+      "request": {
+        "method": "DELETE",
+        "url": "{{base}}/projects/{{slug}}/domains/{{domainId}}",
+        "header": [
+          {
+            "key": "Authorization",
+            "value": "Bearer {{session}}"
+          }
+        ]
+      }
+    },
+    {
+      "name": "Stop",
+      "request": {
+        "method": "POST",
+        "url": "{{base}}/projects/{{slug}}/stop",
+        "header": [
+          {
+            "key": "Authorization",
+            "value": "Bearer {{session}}"
+          },
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{}"
+        }
+      }
+    },
+    {
+      "name": "Logout",
+      "request": {
+        "method": "POST",
+        "url": "{{base}}/logout",
+        "header": [
+          {
+            "key": "Authorization",
+            "value": "Bearer {{session}}"
+          }
+        ]
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.environment.unset(\"session\");"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Local samples only \u2022 password login",
+      "request": {
+        "method": "POST",
+        "url": "{{base}}/login",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"password\": \"{{password}}\"\n}"
+        }
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "if (pm.response.code < 300) {",
+              "  pm.environment.set(\"session\", pm.response.json().token);",
+              "}"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Create project",
+      "request": {
+        "method": "POST",
+        "url": "{{base}}/projects",
+        "header": [
+          {
+            "key": "Authorization",
+            "value": "Bearer {{session}}"
+          },
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"slug\": \"{{slug}}\",\n  \"source\": \"{{source}}\"\n}"
+        }
+      }
+    },
+    {
+      "name": "Cloud capacity (staging only)",
+      "request": {
+        "method": "GET",
+        "url": "{{base}}/cloud/capacity",
+        "header": [
+          {
+            "key": "Authorization",
+            "value": "Bearer {{session}}"
+          }
+        ],
+        "description": "Use after OAuth sign-in over the dedicated cloud staging tunnel. Disabled on the Mac API."
+      }
+    }
+  ],
+  "variable": [
+    {
+      "key": "base",
+      "value": "http://127.0.0.1:5001"
+    },
+    {
+      "key": "slug",
+      "value": "my-app"
+    },
+    {
+      "key": "source",
+      "value": "hello"
+    },
+    {
+      "key": "hostname",
+      "value": "app.customer.com"
+    },
+    {
+      "key": "page",
+      "value": "1"
+    },
+    {
+      "key": "repository",
+      "value": "docker/welcome-to-docker"
+    },
+    {
+      "key": "ref",
+      "value": ""
+    }
+  ]
+}
