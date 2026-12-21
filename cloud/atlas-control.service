@@ -1,0 +1,21 @@
+[Unit]
+Description=Atlas cloud control plane
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+WorkingDirectory=/opt/atlas/cedar/cloud
+User=atlas-control
+Group=atlas-control
+Environment=NODE_ENV=production
+ExecStart=/usr/bin/node /opt/atlas/cedar/cloud/start.js
+Restart=on-failure
+RestartSec=15
+UMask=0077
+PrivateTmp=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/opt/atlas/cedar/cloud/private
+ReadWritePaths=/var/lib/atlas-control/.docker
+[Install]
+WantedBy=multi-user.target

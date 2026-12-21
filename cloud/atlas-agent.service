@@ -1,0 +1,22 @@
+[Unit]
+Description=Atlas private compute agent
+After=network-online.target docker.service
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+WorkingDirectory=/opt/atlas/cedar/cloud
+User=atlas-agent
+Group=atlas-agent
+SupplementaryGroups=docker
+ExecStart=/usr/bin/node /opt/atlas/cedar/cloud/agent.js
+Restart=on-failure
+RestartSec=10
+UMask=0077
+PrivateTmp=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+Environment=ATLAS_DISK_PATH=/
+[Install]
+WantedBy=multi-user.target
