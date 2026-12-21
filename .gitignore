@@ -1,0 +1,23 @@
+/node_modules
+/.atlas/
+.env
+*.pem
+
+.env.local
+
+/cloud/node_modules/
+/cloud/.env*
+!/cloud/.env.example
+!/cloud/.env.agent.example
+/cloud/private/
+/cloud/pools/**/.terraform/
+/cloud/pools/**/*.tfstate*
+/cloud/pools/**/*.tfvars*
+/cloud/pools/**/plan.out
+/cloud/standalone/**/.terraform/
+/cloud/standalone/**/*.tfstate*
+/cloud/standalone/**/*.tfvars*
+/cloud/standalone/**/plan.out
+
+# Generated framework sample output
+/samples/spring/target/
