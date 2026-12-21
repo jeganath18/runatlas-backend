@@ -20,7 +20,9 @@ async function resolveImage(job,source,allow,change,request=fetch,packageAuth){
   const path=registry.slice(8)
   const get=(url,headers)=>request(url,{headers,redirect:'error',signal:AbortSignal.timeout(20000)})
   const auth=await get('https://ghcr.io/token?service=ghcr.io&scope=repository:'+path+':pull',packageAuth?{Authorization:'Basic '+packageAuth}:{})
-  check(auth.ok,'Check the package name, Actions run and read:packages access')
+  check(auth.ok,packageAuth
+    ? 'GHCR denied the package token. Check read:packages access and package ownership.'
+    : 'GHCR image unavailable. Merge the build PR and check GitHub Actions. For private packages, also supply a read:packages token.')
   const {token}=await auth.json()
   check(token,'Missing registry authorization')
   const fixed=dockerfile.match(/^\s*FROM\s+--platform=linux\/(arm64|amd64)\b/im)?.[1]

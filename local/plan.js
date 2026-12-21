@@ -9,6 +9,7 @@ const frameworks = {
   vue:'Vue', react:'React', svelte:'Svelte', vite:'Vite'
 }
 const python = ['FastAPI','Django','Flask','Starlette','Sanic','Tornado','Bottle','Falcon']
+const pythonRequirement = /^[\w.-]+(?:\[[\w.,-]+\])?(?:\s*(?:===|==|~=|!=|<=|>=|<|>)\s*[\w.*+!-]+(?:\s*,\s*(?:===|==|~=|!=|<=|>=|<|>)\s*[\w.*+!-]+)*)?$/
 function check(ok,message){ if(!ok) throw Error(message) }
 function plan(root,opts={},remoteBuild=false){
   const read = name => {
@@ -17,13 +18,14 @@ function plan(root,opts={},remoteBuild=false){
   }
   let runtime='docker', framework=null, port=opts.port, dockerfile=read('Dockerfile')
   const existing=!!dockerfile
+  const webProjects=fs.readdirSync(root,{withFileTypes:true}).filter(file=>file.isFile()&&/^[\w.-]+\.csproj$/.test(file.name)&&/Microsoft\.NET\.Sdk\.Web/.test(read(file.name))).map(file=>file.name)
   let platforms=[opts.architecture||native], start, build, memory=512
   if(existing){
     check(/^FROM\s+/im.test(dockerfile) && !/^\s*(?:#\s*syntax=|ADD\s|VOLUME\s|ONBUILD\s)|--(?:privileged|security|network|mount)=/im.test(dockerfile),'Dockerfile requires manual review')
     const fixed=[...dockerfile.matchAll(/--platform=linux\/(amd64|arm64)/gi)].map(m=>m[1])
     if(fixed.length) platforms=[...new Set(fixed)]
     port ??= Number(dockerfile.match(/^\s*EXPOSE\s+(\d+)/im)?.[1])
-  } else if(read('package.json')){
+  } else if(read('package.json')&&!read('artisan')&&!webProjects.length){
     runtime='node'
     let pkg
     try {pkg=JSON.parse(read('package.json'))} catch {throw Error('Invalid package.json')}
@@ -37,11 +39,11 @@ function plan(root,opts={},remoteBuild=false){
     check(!Object.keys(deps).length || read('package-lock.json'),'Provide package-lock.json for npm ci')
     build=pkg.scripts?.build?'npm run build':null
     const install=read('package-lock.json')?'RUN npm ci --no-audit --no-fund':''
-    const stage=['FROM node:22-alpine AS build','WORKDIR /app','COPY . .',install,build?'RUN npm run build':''].join('\n')
+    const stage=['FROM node:24-bookworm-slim AS build','WORKDIR /app','ENV NEXT_TELEMETRY_DISABLED=1','COPY . .',install,build?'RUN npm run build':''].join('\n')
     if((!pkg.scripts?.start || /^(react-scripts start|ng serve|vite)/.test(pkg.scripts.start)) && build && ['React','Vue','Angular','Svelte','Vite','Astro','Gatsby'].includes(framework)){
       const out=framework==='Gatsby'?'public':deps['react-scripts']?'build':'dist'
       dockerfile=stage+'\nRUN set -eu; dir=$(find '+out+' -name index.html | head -1); test -n "$dir"; cp -r "$(dirname "$dir")" /site\nFROM nginxinc/nginx-unprivileged:1.27-alpine\nCOPY --from=build /site /usr/share/nginx/html\nUSER 101'
-      if(deps['react-router-dom'] || deps['vue-router']){
+      if(['React','Vue','Angular','Svelte','Vite'].includes(framework)){
         const conf="RUN printf '%s\\n' 'server { listen 8080; root /usr/share/nginx/html; location / { try_files $uri $uri/ /index.html; } }' > /tmp/atlas.conf"
         dockerfile=dockerfile.replace('FROM nginxinc/',()=>conf+'\nFROM nginxinc/').replace('USER 101','COPY --from=build /tmp/atlas.conf /etc/nginx/conf.d/default.conf\nUSER 101')
       }
@@ -51,7 +53,8 @@ function plan(root,opts={},remoteBuild=false){
     }else{
       check(pkg.scripts?.start && !/^(vite|react-scripts start|ng serve|next dev|nodemon)\b/.test(pkg.scripts.start),'Provide a production npm start script')
       start='npm start'
-      dockerfile=stage+'\n'+(install?'RUN npm prune --omit=dev --no-audit':'')+'\nFROM node:22-alpine\nWORKDIR /app\nCOPY --from=build --chown=node:node /app .\nENV NODE_ENV=production HOST=0.0.0.0\nUSER node\nCMD ["npm","start"]'
+      const cache=framework==='Next.js'?'RUN rm -rf .next/cache && ln -s /tmp/atlas-next-cache .next/cache':''
+      dockerfile=[stage,install?'RUN npm prune --omit=dev --no-audit':'',cache,'FROM node:24-bookworm-slim','WORKDIR /app','COPY --from=build /app .','ENV NODE_ENV=production HOME=/tmp HOST=0.0.0.0 HOSTNAME=0.0.0.0 NEXT_TELEMETRY_DISABLED=1 PORT='+port,'USER 10001','CMD ["npm","start"]'].join('\n')
     }
   }else if(read('requirements.txt')||read('pyproject.toml')||read('server.py')){
     runtime='python'
@@ -59,23 +62,28 @@ function plan(root,opts={},remoteBuild=false){
     const req=read('requirements.txt')
     framework=python.find(f=>new RegExp('\\b'+f+'\\b','i').test(req+read('pyproject.toml'))) || 'Python'
     check(req || !read('pyproject.toml'),'Provide pinned requirements.txt')
-    check(req.split('\n').every(l=>!l.trim()||l.trim().startsWith('#')||/^[\w.\[\],-]+==[\w.+-]+$/.test(l.trim())),'Pin Python packages with ==')
+    check(req.split('\n').every(l=>!l.trim()||l.trim().startsWith('#')||pythonRequirement.test(l.trim())),'Use PyPI package names or version constraints in requirements.txt')
     const mod=['main','app','server'].find(n=>read(n+'.py'))
+    let serverPackage=''
     if(framework==='Django'){
       const wsgi=fs.readdirSync(root).find(n=>/^[\w]+$/.test(n)&&read(n+'/wsgi.py'))
       check(wsgi && /gunicorn==/i.test(req),'Provide Django wsgi.py and gunicorn')
       start=['gunicorn',wsgi+'.wsgi:application','--bind','0.0.0.0:'+port]
     }else if(['FastAPI','Starlette'].includes(framework)){
-      check(mod && /uvicorn.*==/i.test(req),'Provide uvicorn and main.py or app.py')
+      check(mod,'Provide main.py or app.py with an ASGI app')
+      if(!/^uvicorn(?:\b|\[)/im.test(req))serverPackage='uvicorn==0.34.3'
       start=['uvicorn',mod+':app','--host','0.0.0.0','--port',String(port)]
     }else if(framework==='Flask'){
-      check(mod && /gunicorn==/i.test(req),'Provide gunicorn and app.py or main.py')
+      check(mod,'Provide app.py or main.py with a Flask app')
+      if(!/^gunicorn\b/im.test(req))serverPackage='gunicorn==23.0.0'
       start=['gunicorn',mod+':app','--bind','0.0.0.0:'+port]
     }else {
       check(mod,'Provide Python entry point')
       start=['python',mod+'.py']
     }
-    dockerfile=['FROM python:3.12-slim','WORKDIR /app','COPY . .',req?'RUN pip install --no-cache-dir -r requirements.txt':'','USER 10001','CMD '+JSON.stringify(start)].join('\n')
+    const command=start[0]==='uvicorn' ? ['sh','-c','exec uvicorn '+start[1]+' --host 0.0.0.0 --port "$PORT"'] :
+      start[0]==='gunicorn' ? ['sh','-c','exec gunicorn '+start[1]+' --bind "0.0.0.0:$PORT"'] : start
+    dockerfile=['FROM python:3.12-slim','WORKDIR /app','ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PORT='+port,'COPY . .',req||serverPackage?'RUN pip install --no-cache-dir '+[req?'-r requirements.txt':'',serverPackage].filter(Boolean).join(' '):'','USER 10001','CMD '+JSON.stringify(command)].join('\n')
   }else if(read('pom.xml')||read('build.gradle')||read('build.gradle.kts')){
     runtime='java'
     port ??=8080
@@ -85,8 +93,44 @@ function plan(root,opts={},remoteBuild=false){
     framework=/spring-boot|org.springframework.boot/.test(config)?'Spring Boot':/quarkus/.test(config)?'Quarkus':'Java'
     check(framework!=='Quarkus','Provide a Dockerfile for Quarkus fast-jar')
     build=maven?'mvn -B package -DskipTests':'gradle --no-daemon bootJar'
-    dockerfile=['FROM '+(maven?'maven:3.9-eclipse-temurin-21':'gradle:8-jdk21')+' AS build','WORKDIR /app','COPY . .','RUN '+build+' && cp '+(maven?'target':'build/libs')+'/*.jar /app.jar','FROM eclipse-temurin:21-jre','COPY --from=build /app.jar /app.jar','USER 10001','CMD ["java","-jar","/app.jar"]'].join('\n')
+    const jars=maven?'target':'build/libs'
+    dockerfile=['FROM '+(maven?'maven:3.9-eclipse-temurin-21':'gradle:8-jdk21')+' AS build','WORKDIR /app','COPY . .','RUN '+build+' && set -- $(find '+jars+' -maxdepth 1 -name "*.jar" ! -name "*-plain.jar" ! -name "*-sources.jar" ! -name "*-javadoc.jar") && test "$#" = 1 && cp "$1" /app.jar','FROM eclipse-temurin:21-jre','COPY --from=build /app.jar /app.jar','ENV SERVER_PORT='+port+' JAVA_TOOL_OPTIONS="-XX:MaxRAMPercentage=65.0 -XX:+UseSerialGC"','USER 10001','CMD ["java","-jar","/app.jar"]'].join('\n')
     start='java -jar /app.jar'
+  }else if(webProjects.length){
+    check(webProjects.length===1,'Provide a Dockerfile for multiple ASP.NET Core projects')
+    const project=webProjects[0]
+    const version=read(project).match(/<TargetFramework>net(8|10)\.0<\/TargetFramework>/)?.[1]
+    check(version,'ASP.NET Core automatic builds support .NET 8 and 10')
+    const assembly=read(project).match(/<AssemblyName>([\w.-]+)<\/AssemblyName>/)?.[1]||path.basename(project,'.csproj')
+    runtime='dotnet'
+    framework='ASP.NET Core'
+    port ??=8080
+    build='dotnet publish'
+    start='dotnet '+assembly+'.dll'
+    dockerfile=['FROM mcr.microsoft.com/dotnet/sdk:'+version+'.0 AS build','WORKDIR /src','COPY . .','RUN dotnet publish '+JSON.stringify(project)+' --configuration Release -o /out','FROM mcr.microsoft.com/dotnet/aspnet:'+version+'.0','WORKDIR /app','COPY --from=build /out .','ENV HOME=/tmp PORT='+port+' DOTNET_EnableDiagnostics=0','USER 10001','CMD '+JSON.stringify(['sh','-c','export ASPNETCORE_URLS="http://0.0.0.0:$PORT"; exec dotnet '+assembly+'.dll'])].join('\n')
+  }else if(read('artisan')&&read('composer.json')){
+    const composer=JSON.parse(read('composer.json'))
+    check(composer.require?.['laravel/framework']&&read('composer.lock'),'Provide Laravel composer.json and composer.lock')
+    runtime='php'
+    framework='Laravel'
+    port ??=8080
+    check(port>=1024,'Laravel uses an unprivileged container port (1024 or higher)')
+    build='composer install'
+    start='frankenphp run'
+    dockerfile=[
+      'FROM dunglas/frankenphp:1-php8.4-bookworm',
+      'RUN apt-get update && apt-get install -y --no-install-recommends unzip && rm -rf /var/lib/apt/lists/*',
+      'RUN setcap -r /usr/local/bin/frankenphp',
+      'COPY --from=composer:2 /usr/bin/composer /usr/local/bin/composer',
+      'WORKDIR /app',
+      'COPY . .',
+      'RUN composer install --no-dev --prefer-dist --no-interaction --no-progress && rm -rf storage bootstrap/cache && ln -s /tmp/atlas-laravel/storage storage && ln -s /tmp/atlas-laravel/cache bootstrap/cache',
+      'RUN printf "%s\\n" \'{\' \' admin off\' \' auto_https off\' \' frankenphp\' \'}\' \':{\$PORT} {\' \' root * /app/public\' \' php_server\' \'}\' > /etc/frankenphp/atlas.Caddyfile',
+      'ENV PORT='+port+' APP_ENV=production APP_DEBUG=false LOG_CHANNEL=stderr SESSION_DRIVER=array CACHE_STORE=array QUEUE_CONNECTION=sync XDG_CONFIG_HOME=/tmp XDG_DATA_HOME=/tmp',
+      'USER 10001',
+      'HEALTHCHECK NONE',
+      'CMD ["sh","-c","mkdir -p /tmp/atlas-laravel/storage/framework/views /tmp/atlas-laravel/storage/framework/sessions /tmp/atlas-laravel/storage/framework/cache /tmp/atlas-laravel/cache && export APP_KEY=\${APP_KEY:-base64:$(php -r \'echo base64_encode(random_bytes(32));\')} && exec frankenphp run --config /etc/frankenphp/atlas.Caddyfile --adapter caddyfile"]'
+    ].join('\n')
   }else throw Error('Unsupported layout. Provide a Dockerfile')
   check(Number.isInteger(port)&&port>0&&port<=65535,'Supply a valid internal port')
   const architecture=opts.architecture || platforms[0]

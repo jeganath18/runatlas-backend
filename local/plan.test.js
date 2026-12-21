@@ -33,6 +33,30 @@ for(const name of python){
   })
 }
 test('Spring Boot',()=>assert.equal(plan(path.join(__dirname,'../samples/spring')).info.framework,'Spring Boot'))
+test('Python web recipes add servers and reject remote requirement sources',t=>{
+  const flask=plan(fixture(t,{'app.py':'app=1','requirements.txt':'Flask>=3.1,<4'}))
+  assert.equal(flask.info.framework,'Flask')
+  assert.match(flask.dockerfile,/gunicorn==/)
+  const fastapi=plan(fixture(t,{'main.py':'app=1','requirements.txt':'fastapi[standard]>=0.115'}))
+  assert.equal(fastapi.info.framework,'FastAPI')
+  assert.match(fastapi.dockerfile,/uvicorn==/)
+  const remote=fixture(t,{'app.py':'app=1','requirements.txt':'flask @ https://example.invalid/archive.zip'})
+  assert.throws(()=>plan(remote),/PyPI/)
+})
+test('Laravel detection uses Composer even when a Vite manifest is present',t=>{
+  const app=fixture(t,{'package.json':'{}','artisan':'artisan','composer.json':'{"require":{"laravel/framework":"^12.0"}}','composer.lock':'{}'})
+  const result=plan(app)
+  assert.equal(result.info.framework,'Laravel')
+  assert.equal(result.info.port,8080)
+  assert.match(result.dockerfile,/php_server/)
+})
+test('ASP.NET Core respects the project target and assembly name',t=>{
+  const app=fixture(t,{'Example.csproj':'<Project Sdk="Microsoft.NET.Sdk.Web"><TargetFramework>net8.0</TargetFramework><AssemblyName>Example.App</AssemblyName></Project>'})
+  const result=plan(app)
+  assert.equal(result.info.framework,'ASP.NET Core')
+  assert.match(result.dockerfile,/dotnet\/sdk:8.0/)
+  assert.match(result.dockerfile,/exec dotnet Example\.App\.dll/)
+})
 test('hostname validation',()=>{
   assert.equal(normalize('WEB.Customer.com.'),'web.customer.com')
   for(const bad of ['localhost','x.localhost','127.1','127.0.0.1','*.customer.com','user@a.com','x.com/path','foo.internal','x.com:80','a..com','a.com\n'])assert.throws(()=>normalize(bad))

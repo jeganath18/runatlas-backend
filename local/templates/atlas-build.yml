@@ -29,6 +29,8 @@ jobs:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
+          fixed=$(sed -nE 's/^[[:space:]]*[Ff][Rr][Oo][Mm][[:space:]]+--platform=linux\/(arm64|amd64)[[:space:]].*/\1/p' .github/atlas/Dockerfile | sort -u)
+          if [[ -n "$fixed" ]]; then ARCH="$fixed"; fi
           case "$ARCH" in arm64|amd64) ;; *) exit 1 ;; esac
           image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/atlas-${GITHUB_REPOSITORY#*/}"
           image="${image,,}"
@@ -42,7 +44,7 @@ jobs:
               --metadata-file "$RUNNER_TEMP/atlas.json" .
           }
           if ! build "$ARCH"; then
-            test "$ARCH" = arm64
+            if [[ "$ARCH" != arm64 || -n "$fixed" ]]; then exit 1; fi
             ARCH=amd64
             build "$ARCH"
           fi

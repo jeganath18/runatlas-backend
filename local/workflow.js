@@ -9,9 +9,9 @@ function generate(root){
   const ignore=path.join(root,'.dockerignore')
   return {
     '.github/workflows/atlas-build.yml':fs.readFileSync(path.join(__dirname,'templates/atlas-build.yml'),'utf8'),
-    '.github/atlas/Dockerfile':(info.start==='nginx'?dockerfile.replace('FROM node:', 'FROM --platform=$BUILDPLATFORM node:'):dockerfile)+'\n',
+    '.github/atlas/Dockerfile':(info.start==='nginx'?dockerfile.replace('FROM node:', 'FROM --platform=$BUILDPLATFORM node:'):dockerfile).trimEnd()+'\n',
     '.github/atlas/Dockerfile.dockerignore':(fs.existsSync(ignore)?fs.readFileSync(ignore,'utf8'):'')+
-      '\n**/.git\n**/.github\n**/.env*\n**/.npmrc\n**/.ssh\n**/.aws\n**/*.pem\n**/*.key\n**/node_modules\n'
+      '\n**/.git\n**/.github\n**/.env*\n**/.npmrc\n**/.ssh\n**/.aws\n**/*.pem\n**/*.key\n**/credentials.json\n**/service-account*.json\n**/node_modules\n**/vendor\n**/bin\n**/obj\n'
   }
 }
 async function propose(session,p,dir){
@@ -23,6 +23,7 @@ async function propose(session,p,dir){
   check(parent.sha===p.github.sha,'Branch changed. Refresh with Deploy before creating a build PR.')
   const files=generate(path.join(dir,'imports',p.source))
   const tree=await request('git/trees/'+parent.commit.tree.sha+'?recursive=1')
+  check(!tree.tree.some(({path})=>/(^|\/)(\.env|credentials\.json|service-account[^/]*\.json)$/.test(path)), 'Remove tracked .env or credential files before publishing a container. Rotate any credentials that were committed.')
   check(!tree.truncated&&!tree.tree.some(t=>Object.hasOwn(files,t.path)),'RunAtlas files already exist. Check Actions in GitHub.')
   const next=await request('git/trees',{base_tree:parent.commit.tree.sha,tree:Object.entries(files).map(([path,content])=>({path,type:'blob',mode:'100644',content}))})
   const commit=await request('git/commits',{message:'Build RunAtlas images with GitHub Actions',parents:[parent.sha],tree:next.sha})

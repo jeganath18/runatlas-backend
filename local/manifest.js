@@ -3,7 +3,7 @@ const {randomUUID}=require('node:crypto')
 const fs=require('node:fs/promises')
 const path=require('node:path')
 const {check}=require('./plan')
-const keep=/^(\.dockerignore|Dockerfile|package\.json|requirements\.txt|pyproject\.toml|pom\.xml|build\.gradle(\.kts)?)$/
+const keep=/^(\.dockerignore|Dockerfile|package\.json|composer\.json|requirements\.txt|pyproject\.toml|pom\.xml|build\.gradle(\.kts)?|[\w.-]+\.csproj)$/
 async function snapshot(dir,meta,session,api){
   const repo=meta.full_name
   const branch=meta.default_branch
@@ -22,7 +22,7 @@ async function snapshot(dir,meta,session,api){
         check(item.size<=262144&&/^[0-9a-f]{40}$/.test(item.sha),'Manifest too large')
         const blob=await get('git/blobs/'+item.sha)
         await fs.writeFile(path.join(dest,name),Buffer.from(blob.content,'base64'),{flag:'wx',mode:0o600})
-      }else if(/^(package-lock\.json|(app|main|server)\.py|\w+\/wsgi\.py)$/.test(name)){
+      }else if(/^(artisan|composer\.lock|package-lock\.json|(app|main|server)\.py|\w+\/wsgi\.py)$/.test(name)){
         await fs.mkdir(path.dirname(path.join(dest,name)),{recursive:true})
         await fs.writeFile(path.join(dest,name),'present',{flag:'wx'})
       }
