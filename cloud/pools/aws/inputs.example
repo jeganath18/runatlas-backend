@@ -1,0 +1,5 @@
+region = "us-east-1"
+pools = {
+  atlas-arm64 = { launch_template_id = "REPLACE_ARM_TEMPLATE", launch_version = "1", private_subnets = ["REPLACE_PRIVATE_SUBNET"], max = 2 }
+  atlas-amd64 = { launch_template_id = "REPLACE_X86_TEMPLATE", launch_version = "1", private_subnets = ["REPLACE_PRIVATE_SUBNET"], max = 2 }
+}
