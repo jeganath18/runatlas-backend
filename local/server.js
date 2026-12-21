@@ -1,0 +1,319 @@
+const express=require('express')
+const http=require('node:http')
+const fs=require('node:fs')
+const path=require('node:path')
+const {randomUUID,randomBytes,createHash,timingSafeEqual}=require('node:crypto')
+const {LocalComputeProvider}=require('./provider')
+const {check}=require('./plan')
+const github=require('./github')
+const {normalize}=require('./domains')
+const now=()=>new Date().toISOString()
+const secret=()=>randomBytes(32).toString('hex')
+const hash=x=>createHash('sha256').update(String(x)).digest()
+const match=(a,b)=>timingSafeEqual(hash(a),hash(b))
+const loopback='127.0.0.1'
+const validSlug=s=>typeof s==='string' && /^[a-z][a-z0-9-]{0,60}[a-z0-9]$/.test(s)
+function create({dir,root,oauth,cloud,edgePort=80,provider=new LocalComputeProvider()}){
+  check(cloud||process.env.NODE_ENV!=='production','Local mode only')
+  fs.mkdirSync(dir,{recursive:true,mode:0o700})
+  const key=path.join(dir,'login')
+  if(!fs.existsSync(key))fs.writeFileSync(key,secret(),{mode:0o600,flag:'wx'})
+  const passwordHash=hash(fs.readFileSync(key,'utf8').trim())
+  const sessions=new Map()
+  const state=path.join(dir,'state.json')
+  const db=cloud?cloud.read():fs.existsSync(state)?JSON.parse(fs.readFileSync(state)):{projects:[],jobs:[],domains:[]}
+  const save=()=>{
+    if(cloud)return cloud.save(db)
+    fs.writeFileSync(state+'.tmp',JSON.stringify(db),{mode:0o600})
+    fs.renameSync(state+'.tmp',state)
+  }
+  const hosted=cloud?.config.publicLaunch
+  const plans=require('../cloud/plans')
+  const app=express()
+  const limits=new Map()
+  if(hosted){
+    setInterval(()=>limits.clear(),60000).unref()
+    app.use((req,res,next)=>{
+      const addr=req.get('X-Real-IP')||req.socket.remoteAddress
+      const key=addr+(req.method==='GET'?'read':'write')
+      const count=(limits.get(key)||0)+1
+      if(count>(req.method==='GET'?300:24)||limits.size>20000)return res.sendStatus(429)
+      limits.set(key,count)
+      next()
+    })
+  }
+  app.disable('x-powered-by')
+  app.use((req,res,next)=>{
+    const origin=req.headers.origin
+    if(!['127.0.0.1','localhost'].includes(req.hostname))return res.sendStatus(403)
+    if(origin){
+      if(origin!==require('./oauth').frontend)return res.sendStatus(403)
+      res.set({'Access-Control-Allow-Origin':origin,'Access-Control-Allow-Headers':'Content-Type,Authorization','Access-Control-Allow-Methods':'GET,POST,DELETE,OPTIONS'})
+      if(req.method==='OPTIONS')return res.sendStatus(204)
+    }
+    res.set({'Cache-Control':'no-store','Referrer-Policy':'no-referrer','X-Content-Type-Options':'nosniff'})
+    next()
+  },express.json({limit:'8kb'}))
+  function issue(session){
+    const token=secret()
+    sessions.set(hash(token).toString('hex'),{...session,until:Date.now()+3600000})
+    return {token,account:session.account,privateAccess:session.privateAccess,expiresIn:3600,plan:'free'}
+  }
+  setInterval(()=>{for(const [k,v] of sessions)if(v.until<=Date.now())sessions.delete(k)},60000).unref()
+  app.get('/plans',(_req,res)=>res.json({amount:Number(process.env.ATLAS_PRICE_INR)||null,contact:process.env.ATLAS_SALES_EMAIL}))
+  app.get('/healthz',(_req,res)=>res.json({ok:true}))
+  require('./oauth').attach(app,issue,oauth)
+  app.post('/login',(req,res)=>{
+    if(cloud)return res.sendStatus(404)
+    if(!timingSafeEqual(hash(req.body?.password),passwordHash))return res.sendStatus(401)
+    res.json(issue({}))
+  })
+  app.use((req,res,next)=>{
+    const token=req.get('authorization')?.match(/^Bearer ([a-f0-9]{64})$/)?.[1]
+    req.key=hash(token).toString('hex')
+    req.session=sessions.get(req.key)
+    if(!(req.session?.until>Date.now()))return res.sendStatus(401)
+    if(cloud&&!hosted&&!cloud.config.users.includes(req.session.account?.id))return res.sendStatus(403)
+    next()
+  })
+  if(hosted)plans.attach(app,db,cloud,dir,save)
+  app.get('/me',(req,res)=>res.json({account:req.session.account,privateAccess:req.session.privateAccess,plan:'free'}))
+  app.post('/logout',(req,res)=>{sessions.delete(req.key);res.sendStatus(204)})
+  if(cloud)app.get('/cloud/capacity',(req,res)=>{
+    const scheduler=cloud.scheduler
+    const pools=cloud.config.pools.map(p=>{
+      const nodes=scheduler.inventory().filter(n=>n.pool===p.id&&n.status==='ready')
+      return {provider:p.provider,architecture:p.arch,region:p.region,estimatedNodeUSDHour:p.price,ready:nodes.length,
+        availableMilliCPU:nodes.reduce((sum,n)=>sum+Math.max(n.availableCpu,0),0),
+        availableMemoryMiB:nodes.reduce((sum,n)=>sum+Math.max(n.availableRam,0),0)}
+    })
+    res.json({scaling:cloud.config.write,pools})
+  })
+  const job=id=>db.jobs.find(j=>j.id===id)
+  const url=slug=>cloud?'https://'+slug+'.'+cloud.config.base:'http://'+slug+'.localhost'+(edge.address().port===80?'':':'+edge.address().port)
+  const project=slug=>db.projects.find(p=>p.slug===slug)
+  const pending=j=>!['RUNNING','FAILED','STOPPED'].includes(j.status)
+  const change=(j,status)=>{
+    j.status=status
+    j.updatedAt=now()
+    j.events.push({status,at:j.updatedAt})
+    save()
+  }
+  let queue=Promise.resolve()
+  function enqueue(j,key){
+    queue=queue.then(async()=>{
+      const p=project(j.slug)
+      const work=path.join(dir,j.id)
+      try{
+        if(p.github){
+          const session=sessions.get(key)
+          check(session?.until>Date.now() && session.account?.id===p.github.userId,'Sign in again to redeploy')
+          const repo=await github.authorize(session,p.github.repository)
+          check(repo.id===p.github.repositoryId,'Repository identity changed')
+          if(hosted){
+            check(repo.owner.id===session.account.id&&repo.permissions.admin,'Repository ownership changed')
+            const next=await require('./manifest').snapshot(dir,repo,session,github.api)
+            const prev=p.source
+            Object.assign(p,next);save()
+            if(/^[a-f0-9-]{36}$/.test(prev))fs.rmSync(path.join(dir,'imports',prev),{recursive:true,force:true})
+          }
+          j.commitSha=p.github.sha
+        }
+        const sourceRoot=p.github?path.join(dir,'imports'):root
+        const source=path.join(sourceRoot,p.source)
+        if(cloud)await cloud.deploy(j,p,source,work,s=>change(j,s))
+        else await require('./worker').deployInWorker(j,s=>change(j,s),source,work)
+        if(hosted)plans.activate(db,p)
+        const old=job(p.active)
+        p.active=j.id
+        j.url=url(j.slug)
+        change(j,'RUNNING')
+        if(old){
+          try{await provider.remove(old.id);change(old,'STOPPED')}
+          catch{old.cleanupRequired=true;save()}
+        }
+      }catch(e){
+        j.failureStage=j.status
+        j.error=e.code?'Cannot prepare local source or build workspace':e.message
+        j.retryable=true
+        try{await provider.remove(j.id)}catch{j.cleanupRequired=true}
+        change(j,'FAILED')
+      }finally{cloud?.packageAuth?.delete(j.id);fs.rmSync(path.join(work,'context'),{recursive:true,force:true})}
+    }).catch(()=>console.error('Local deployment storage error'))
+  }
+  for(const p of db.projects)delete p.stopping
+  for(const j of db.jobs.filter(pending)){
+    if(cloud){
+      cloud.scheduler.stop(j.id)
+      j.failureStage=j.status;j.error='Control restarted. Sign in and retry.';j.retryable=true;change(j,'FAILED')
+    }else if(j.status==='QUEUED')enqueue(j)
+    else {j.failureStage=j.status;j.error='Worker interrupted';j.retryable=true;j.cleanupRequired=true;change(j,'FAILED')}
+  }
+  const visible=(req,p)=>p && (p.github ? p.github.userId===req.session.account?.id : !req.session.account)
+  app.use('/github',(req,res,next)=>req.session.account?next():res.sendStatus(401))
+  app.get('/github/app/status',async(req,res)=>{
+    const meta=await github.authorize(req.session,req.query.repository)
+    check(meta.permissions?.admin,'Repository administrator required for setup')
+    const result=await require('./github-app').inspect(meta.full_name)
+    check(result.repositoryId===meta.id,'Repository changed')
+    res.json(result)
+  })
+  app.get('/github/repos',async(req,res)=>res.json(await github.list(req.session,Number(req.query.page||1))))
+  app.post('/github/import',async(req,res)=>{
+    const {slug,repository,ref}=req.body||{}
+    check(validSlug(slug)&&(!cloud||slug!=='edge'),'Invalid or reserved slug')
+    if(project(slug))return res.sendStatus(409)
+    let meta
+    if(cloud?.config.published){
+      meta=await github.authorize(req.session,repository)
+      check(meta.owner.id===req.session.account.id&&meta.permissions.admin,'Import your own GitHub repository')
+      check(!hosted||db.projects.filter(p=>p.github.userId===req.session.account.id).length<5,'Five imported projects per account')
+      check(!ref||ref===meta.default_branch,'Select the default branch for Actions builds')
+    }
+    if(cloud?.config.published)require('../cloud/published').registryFor(repository,cloud.config.registry)
+    const imported=hosted?await require('./manifest').snapshot(dir,meta,req.session,github.api):await github.importRepo(dir,req.session,repository,ref)
+    if(project(slug)||hosted&&(db.projects.length>=100||db.projects.filter(v=>v.github.userId===req.session.account.id).length>=5||db.projects.some(v=>v.github.repositoryId===meta.id&&v.github.userId===req.session.account.id))){
+      fs.rmSync(path.join(dir,'imports',imported.source),{recursive:true,force:true})
+      return res.sendStatus(409)
+    }
+    const p={id:randomUUID(),owner:'github:'+req.session.account.id,slug,...imported,createdAt:now()}
+    db.projects.push(p);save();res.status(201).json(p)
+  })
+  app.get('/projects',(req,res)=>res.json(db.projects.filter(p=>visible(req,p)).map(p=>hosted?{...p,term:plans.status(db,p)}:p)))
+  app.post('/projects',(req,res)=>{
+    if(req.session.account)return res.sendStatus(403)
+    const {slug,source}=req.body||{}
+    check(validSlug(slug)&&validSlug(source),'Invalid slug or source')
+    check(fs.readdirSync(root,{withFileTypes:true}).some(d=>d.isDirectory()&&d.name===source),'Source must be an approved local directory')
+    if(project(slug))return res.sendStatus(409)
+    const p={id:randomUUID(),owner:'local',source,slug,createdAt:now()}
+    db.projects.push(p);save();res.status(201).json(p)
+  })
+  app.use('/projects/:slug',(req,res,next)=>{
+    req.project=project(req.params.slug)
+    if(!visible(req,req.project))return res.sendStatus(404)
+    next()
+  })
+  if(hosted)app.post('/projects/:slug/build-pr',async(req,res)=>{
+    check(req.body?.confirm===req.project.github.repository,'Confirm the repository')
+    const result=await require('./workflow').propose(req.session,req.project,dir)
+    res.status(201).json(result)
+  })
+  app.post('/projects/:slug/deployments',(req,res)=>{
+    const {slug}=req.project
+    if(db.jobs.some(j=>j.slug===slug&&pending(j)))return res.sendStatus(409)
+    if(hosted){
+      check(!req.project.stopping,'Stop in progress')
+      plans.assertSlot(db,req.project)
+      check(db.jobs.filter(j=>pending(j)).length<5,'Deployment queue full')
+      check(db.jobs.filter(j=>j.slug===slug&&Date.parse(j.createdAt)>Date.now()-3600000).length<12,'Hourly deployment limit reached')
+    }
+    const {healthPath='/',port,architecture}=req.body||{}
+    check(!architecture||['amd64','arm64'].includes(architecture),'Invalid architecture')
+    check(port==null||(Number.isInteger(port)&&port>0&&port<65536),'Invalid container port')
+    check(typeof healthPath==='string'&&/^\/[a-zA-Z0-9_./-]{0,150}$/.test(healthPath),'Invalid healthPath')
+    const j={id:randomUUID(),slug,createdAt:now(),options:{healthPath,port,architecture},events:[]}
+    if(hosted&&req.body?.packageToken){
+      const token=req.body.packageToken
+      check(typeof token==='string'&&/^ghp_[a-zA-Z0-9]{30,100}$/.test(token),'Use a classic read:packages token')
+      cloud.packageAuth.set(j.id,Buffer.from(req.session.account.login+':'+token).toString('base64'))
+    }
+    db.jobs.push(j);change(j,'QUEUED');enqueue(j,req.key);res.status(202).json(j)
+  })
+  app.get('/projects/:slug/deployments',(req,res)=>res.json(db.jobs.filter(j=>j.slug===req.project.slug)))
+  app.get('/deployments/:id',(req,res)=>{
+    const j=job(req.params.id)
+    if(!j||!visible(req,project(j.slug)))return res.sendStatus(404)
+    res.json(j)
+  })
+  app.post('/projects/:slug/stop',async(req,res)=>{
+    const p=req.project,j=job(p.active)
+    if(!j||db.jobs.some(x=>x.slug===p.slug&&pending(x)))return res.sendStatus(409)
+    p.stopping=true
+    try{await provider.remove(j.id)}finally{delete p.stopping}
+    if(p.active===j.id)delete p.active
+    change(j,'STOPPED');res.json(j)
+  })
+  app.get('/projects/:slug/domains',(req,res)=>res.json(db.domains.filter(d=>d.projectId===req.project.id)))
+  app.post('/projects/:slug/domains',(req,res)=>{
+    const hostname=normalize(req.body?.hostname)
+    if(cloud){
+      const base=cloud.config.base
+      check(!/^(?:.+\.)?runatlas\.tech$/.test(hostname)&&hostname!==base&&!hostname.endsWith('.'+base),'Reserved hostname')
+      const cutoff=Date.now()-86400000
+      db.domains=db.domains.filter(d=>d.status==='active'||Date.parse(d.createdAt)>cutoff)
+    }
+    check(!hosted||db.domains.filter(d=>d.projectId===req.project.id).length<5,'Domain limit reached')
+    if(db.domains.some(d=>d.hostname===hostname))return res.sendStatus(409)
+    const d={id:randomUUID(),projectId:req.project.id,hostname,status:'pending',verificationToken:secret(),verificationMethod:'mock',verifiedAt:null,tlsStatus:'disabled',createdAt:now(),simulated:true}
+    if(cloud){
+      d.verificationMethod='dns-txt';d.simulated=false
+      d.instructions=require('../cloud/domains').instructions(cloud.config.base,d)
+    }
+    db.domains.push(d);save();res.status(201).json(d)
+  })
+  app.post('/projects/:slug/domains/:id/verify',async(req,res)=>{
+    const d=db.domains.find(x=>x.projectId===req.project.id&&x.id===req.params.id)
+    if(!d)return res.sendStatus(404)
+    if(cloud){
+      const ok=await require('../cloud/domains').verify(cloud.config.base,d).catch(()=>false)
+      if(!ok){d.status='failed';d.tlsStatus='disabled';save();return res.status(409).json({error:'DNS ownership or edge destination not verified'})}
+      d.verifiedAt=now();d.status='active';d.tlsStatus='pending';save();return res.json(d)
+    }
+    if(!match(req.body?.token,d.verificationToken)){if(!d.verifiedAt)d.status='failed';save();return res.sendStatus(403)}
+    d.verifiedAt=now();d.status='verified';save();res.json(d)
+  })
+  app.post('/projects/:slug/domains/:id/simulate-activation',(req,res)=>{
+    if(cloud)return res.sendStatus(404)
+    const d=db.domains.find(x=>x.projectId===req.project.id&&x.id===req.params.id)
+    if(!d?.verifiedAt || d.verificationMethod!=='mock')return res.sendStatus(409)
+    d.status='active';save();res.json(d)
+  })
+  app.delete('/projects/:slug/domains/:id',(req,res)=>{
+    db.domains=db.domains.filter(d=>d.projectId!==req.project.id||d.id!==req.params.id)
+    save();res.sendStatus(204)
+  })
+  app.use((e,req,res,next)=>res.status(400).json({error:e.code||e.type?'Invalid request or unavailable resource':e.message}))
+  if(cloud)cloud.start(db)
+  const edge=http.createServer(async(req,res)=>{
+    if(cloud)return cloud.edge(db,req,res)
+    const slug=req.headers.host?.match(/^([a-z0-9-]+)\.localhost(?::\d+)?$/)?.[1]
+    const j=job(project(slug)?.active)
+    if(j?.status!=='RUNNING'||!req.url.startsWith('/')){res.writeHead(404);return res.end()}
+    try {
+      if(!await provider.running(j))throw Error()
+    }catch{res.writeHead(503);return res.end()}
+    const upstream=http.request({hostname:loopback,port:j.hostPort,path:req.url,method:req.method,headers:req.headers,timeout:30000},r=>{
+      res.writeHead(r.statusCode,r.headers);r.pipe(res)
+    })
+    upstream.on('timeout',()=>upstream.destroy())
+    upstream.on('error',()=>{if(!res.headersSent)res.writeHead(502);res.end()})
+    req.pipe(upstream)
+  })
+  return {app,edge,idle:()=>queue}
+}
+module.exports={create}
+if(require.main===module){
+  const edgePort=Number(process.env.ATLAS_EDGE_PORT||80)
+  check(Number.isInteger(edgePort)&&edgePort>0&&edgePort<65536&&edgePort!==5001,'Invalid routing port')
+  const {app,edge}=create({dir:path.resolve(__dirname,'../.atlas'),root:path.resolve(process.env.ATLAS_SOURCES||path.join(__dirname,'../samples')),edgePort})
+  let port=edgePort
+  edge.on('error',error=>{
+    if(port===80 && !process.env.ATLAS_EDGE_PORT && ['EACCES','EADDRINUSE'].includes(error.code)){
+      port=8088
+      console.warn('Loopback port 80 unavailable, using 8088')
+      return edge.listen(port,loopback)
+    }
+    console.error('Router cannot bind loopback port',port,error.code)
+    process.exitCode=1
+  })
+  edge.once('listening',()=>{
+    app.listen(5001,loopback,()=>console.log('Atlas local API on 127.0.0.1:5001, router on',port))
+      .on('error',error=>{
+        console.error('API cannot bind loopback port 5001',error.code)
+        edge.close()
+        process.exitCode=1
+      })
+  })
+  edge.listen(port,loopback)
+}
