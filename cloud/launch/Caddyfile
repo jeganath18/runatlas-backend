@@ -13,12 +13,12 @@ jeganath.runatlas.tech {
 runatlas.tech, app.runatlas.tech {
     @console {
         host runatlas.tech
-        path /login /auth/* /dashboard /deployments /repositories /pricing
+        path /login /auth/* /dashboard /deployments /deployments/* /repositories /pricing
     }
     redir @console https://app.runatlas.tech{uri} 302
     redir /docs /docs/ 308
     redir /compare /compare/ 308
-    @consolePages path /login /auth/* /dashboard /deployments /repositories /pricing
+    @consolePages path /login /auth/* /dashboard /deployments /deployments/* /repositories /pricing
     header @consolePages X-Robots-Tag "noindex"
     encode zstd gzip
     header {

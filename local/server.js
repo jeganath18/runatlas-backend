@@ -245,14 +245,22 @@ function create({dir,root,oauth,cloud,edgePort=80,provider=new LocalComputeProvi
     }
     res.status(201).json({...p,build})
   })
-  app.get('/projects',(req,res)=>res.json(db.projects.filter(p=>visible(req,p)).map(p=>{
+  function activeDeployment(p) {
     const current=job(p.active)
-    const deployment=current?.status==='RUNNING'&&current.url&&!p.removing?{
-      url:current.url,framework:current.plan?.framework,architecture:current.plan?.architecture,
+    if(current?.status!=='RUNNING'||!current.url||p.removing||p.stopping)return null
+    return {
+      id:current.id,url:current.url,framework:current.plan?.framework,architecture:current.plan?.architecture,
       serving:cloud?.route?!!cloud.route(db,p.slug+'.'+cloud.config.base):true
-    }:null
-    return {...p,deployment,...(hosted?{term:plans.status(db,p),build:autoBuild.summary(p)}:{})}
-  })))
+    }
+  }
+  app.get('/projects',(req,res)=>{
+    const latest=new Map()
+    for(const j of db.jobs)latest.set(j.slug,{status:j.status,createdAt:j.createdAt})
+    res.json(db.projects.filter(p=>visible(req,p)).map(p=>({
+      ...p,deployment:activeDeployment(p),latestDeployment:latest.get(p.slug)||null,
+      ...(hosted?{term:plans.status(db,p),build:autoBuild.summary(p)}:{})
+    })))
+  })
   app.post('/projects',(req,res)=>{
     if(req.session.account)return res.sendStatus(403)
     const {slug,source}=req.body||{}
@@ -299,7 +307,12 @@ function create({dir,root,oauth,cloud,edgePort=80,provider=new LocalComputeProvi
     const {options,packageToken}=deploymentOptions(req.body||{})
     res.status(202).json(startDeployment(req.project,req.key,req.session,options,packageToken))
   })
-  app.get('/projects/:slug/deployments',(req,res)=>res.json(db.jobs.filter(j=>j.slug===req.project.slug)))
+  app.get('/projects/:slug/deployments',(req,res)=>{
+    const active=activeDeployment(req.project)
+    res.json(db.jobs.filter(j=>j.slug===req.project.slug).map(j=>j.id===active?.id
+      ? {...j,active:true,serving:active.serving}
+      : {...j,active:false}))
+  })
   app.get('/deployments/:id',(req,res)=>{
     const j=job(req.params.id)
     if(!j||!visible(req,project(j.slug)))return res.sendStatus(404)

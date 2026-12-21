@@ -129,12 +129,20 @@ test('public sign in, private import, owner isolation and admin billing authoriz
   const project=db.projects[0]
   project.active='active'
   db.jobs.push({id:'active',slug:'example',status:'RUNNING',url:'https://example.apps.runatlas.tech',plan:{framework:'Express',architecture:'arm64'}})
+  const failedAt='2026-12-21T00:00:00.000Z'
+  db.jobs.push({id:'retry',slug:'example',status:'FAILED',createdAt:failedAt})
   db.domains.push({projectId:project.id})
   activate(db,project)
   const trial=status(db,project).expiresAt
   assert.deepEqual(await (await call('/projects/example/logs',first)).json(),{output:'runtime output'})
-  assert.deepEqual((await (await call('/projects',first)).json())[0].deployment,
-    {url:'https://example.apps.runatlas.tech',framework:'Express',architecture:'arm64',serving:true})
+  const [summary]=await (await call('/projects',first)).json()
+  assert.deepEqual(summary.deployment,
+    {id:'active',url:'https://example.apps.runatlas.tech',framework:'Express',architecture:'arm64',serving:true})
+  assert.deepEqual(summary.latestDeployment,{status:'FAILED',createdAt:failedAt})
+  const history=await (await call('/projects/example/deployments',first)).json()
+  assert.deepEqual(history.map(({id,active,serving})=>[id,active,serving]),[
+    ['active',true,true],['retry',false,undefined]
+  ])
   assert.deepEqual(await (await call('/projects',second)).json(),[])
   assert.equal((await call('/projects/example',first,{confirm:'wrong'},'DELETE')).status,400)
   assert.equal((await call('/projects/example',first,{confirm:'example'},'DELETE')).status,204)
