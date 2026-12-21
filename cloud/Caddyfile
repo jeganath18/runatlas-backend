@@ -1,0 +1,16 @@
+{
+  on_demand_tls {
+    ask http://127.0.0.1:9080/_atlas/ask
+  }
+}
+https:// {
+  tls {
+    on_demand
+  }
+  @internal path /_atlas/*
+  respond @internal 404
+  reverse_proxy 127.0.0.1:9080 {
+    header_up Host {host}
+    header_up X-Forwarded-Proto https
+  }
+}
