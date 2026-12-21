@@ -1,0 +1,6 @@
+project = "REPLACE_PROJECT_ID"
+zone = "us-central1-a"
+pools = {
+  atlas-arm64 = "REPLACE_ARM_INSTANCE_TEMPLATE_SELF_LINK"
+  atlas-amd64 = "REPLACE_X86_INSTANCE_TEMPLATE_SELF_LINK"
+}
