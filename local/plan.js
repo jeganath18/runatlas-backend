@@ -11,6 +11,12 @@ const frameworks = {
 const python = ['FastAPI','Django','Flask','Starlette','Sanic','Tornado','Bottle','Falcon']
 const pythonRequirement = /^[\w.-]+(?:\[[\w.,-]+\])?(?:\s*(?:===|==|~=|!=|<=|>=|<|>)\s*[\w.*+!-]+(?:\s*,\s*(?:===|==|~=|!=|<=|>=|<|>)\s*[\w.*+!-]+)*)?$/
 function check(ok,message){ if(!ok) throw Error(message) }
+function nodeEntries(pkg){
+  const {main}=pkg
+  const entry=typeof main==='string'?main.replace(/^\.\//,''):''
+  const safeEntry=/^(?:[\w-][\w.-]*\/)*[\w-][\w.-]*\.(?:js|mjs|cjs)$/.test(entry)
+  return [...new Set([...(safeEntry?[entry]:[]),'server.js','app.js','index.js','server.mjs','index.mjs','server.cjs','index.cjs'])]
+}
 function plan(root,opts={},remoteBuild=false){
   const read = name => {
     const file=path.join(root,name)
@@ -36,9 +42,11 @@ function plan(root,opts={},remoteBuild=false){
       framework=deps.react?'React':deps.vue?'Vue':deps.svelte?'Svelte':deps['@angular/core']?'Angular':'Vite'
     }
     port ??= 3000
-    check(!Object.keys(deps).length || read('package-lock.json'),'Provide package-lock.json for npm ci')
+    const locked=!!read('package-lock.json')
+    const hasDependencies=Object.keys({...deps,...pkg.optionalDependencies,...pkg.peerDependencies}).length>0
+    check(!hasDependencies || locked || remoteBuild,'Provide package-lock.json for npm ci')
     build=pkg.scripts?.build?'npm run build':null
-    const install=read('package-lock.json')?'RUN npm ci --no-audit --no-fund':''
+    const install=locked?'RUN npm ci --no-audit --no-fund':hasDependencies?'RUN npm install --no-audit --no-fund':''
     const stage=['FROM node:24-bookworm-slim AS build','WORKDIR /app','ENV NEXT_TELEMETRY_DISABLED=1','COPY . .',install,build?'RUN npm run build':''].join('\n')
     if((!pkg.scripts?.start || /^(react-scripts start|ng serve|vite)/.test(pkg.scripts.start)) && build && ['React','Vue','Angular','Svelte','Vite','Astro','Gatsby'].includes(framework)){
       const out=framework==='Gatsby'?'public':deps['react-scripts']?'build':'dist'
@@ -51,10 +59,16 @@ function plan(root,opts={},remoteBuild=false){
       port=8080
       start='nginx'
     }else{
-      check(pkg.scripts?.start && !/^(vite|react-scripts start|ng serve|next dev|nodemon)\b/.test(pkg.scripts.start),'Provide a production npm start script')
-      start='npm start'
+      const script=pkg.scripts?.start
+      const entry=!script&&['Node.js','Express','Fastify','Hapi','Koa','Hono'].includes(framework)
+        ?nodeEntries(pkg).find(file=>fs.statSync(path.join(root,file),{throwIfNoEntry:false})?.isFile())
+        :null
+      check(entry || (script&&!/^(vite|react-scripts start|ng serve|next dev|nodemon)\b/.test(script)),
+        'Provide a production npm start script or a JavaScript server entry file')
+      const command=entry?['node','./'+entry]:['npm','start']
+      start=command.join(' ')
       const cache=framework==='Next.js'?'RUN rm -rf .next/cache && ln -s /tmp/atlas-next-cache .next/cache':''
-      dockerfile=[stage,install?'RUN npm prune --omit=dev --no-audit':'',cache,'FROM node:24-bookworm-slim','WORKDIR /app','COPY --from=build /app .','ENV NODE_ENV=production HOME=/tmp HOST=0.0.0.0 HOSTNAME=0.0.0.0 NEXT_TELEMETRY_DISABLED=1 PORT='+port,'USER 10001','CMD ["npm","start"]'].join('\n')
+      dockerfile=[stage,install?'RUN npm prune --omit=dev --no-audit':'',cache,'FROM node:24-bookworm-slim','WORKDIR /app','COPY --from=build /app .','ENV NODE_ENV=production HOME=/tmp HOST=0.0.0.0 HOSTNAME=0.0.0.0 NEXT_TELEMETRY_DISABLED=1 PORT='+port,'USER 10001','CMD '+JSON.stringify(command)].join('\n')
     }
   }else if(read('requirements.txt')||read('pyproject.toml')||read('server.py')){
     runtime='python'
@@ -110,7 +124,8 @@ function plan(root,opts={},remoteBuild=false){
     dockerfile=['FROM mcr.microsoft.com/dotnet/sdk:'+version+'.0 AS build','WORKDIR /src','COPY . .','RUN dotnet publish '+JSON.stringify(project)+' --configuration Release -o /out','FROM mcr.microsoft.com/dotnet/aspnet:'+version+'.0','WORKDIR /app','COPY --from=build /out .','ENV HOME=/tmp PORT='+port+' DOTNET_EnableDiagnostics=0','USER 10001','CMD '+JSON.stringify(['sh','-c','export ASPNETCORE_URLS="http://0.0.0.0:$PORT"; exec dotnet '+assembly+'.dll'])].join('\n')
   }else if(read('artisan')&&read('composer.json')){
     const composer=JSON.parse(read('composer.json'))
-    check(composer.require?.['laravel/framework']&&read('composer.lock'),'Provide Laravel composer.json and composer.lock')
+    check(composer.require?.['laravel/framework'],'Provide a composer.json that requires laravel/framework')
+    check(read('composer.lock')||remoteBuild,'Provide composer.lock')
     runtime='php'
     framework='Laravel'
     port ??=8080
@@ -141,4 +156,4 @@ function plan(root,opts={},remoteBuild=false){
   const info={runtime,framework,port,architecture,architectureVerified:false,existing,build,start,memory,requiredEnvironmentVariables}
   return {info,dockerfile:existing?dockerfile:dockerfile+'\nEXPOSE '+port+'\n'}
 }
-module.exports={plan,check,frameworks,python}
+module.exports={plan,check,frameworks,python,nodeEntries}

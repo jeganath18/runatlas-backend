@@ -28,8 +28,15 @@ async function propose(session,p,dir){
   const existing=(await request('pulls?'+query)).find(pr=>pr.head?.ref===head&&pr.head.repo?.id===meta.id)
   if(existing)return summary(existing)
   const parent=await request('commits/'+encodeURIComponent(meta.default_branch))
-  check(parent.sha===p.github.sha,'Branch changed. Refresh with Deploy before creating a build PR.')
-  const files=generate(path.join(dir,'imports',p.source))
+  const refreshed=parent.sha===p.github.sha?null:await require('./manifest').snapshot(dir,meta,session,api)
+  let files
+  const source=path.join(dir,'imports',refreshed?.source||p.source)
+  try{
+    check(!refreshed||refreshed.github.sha===parent.sha,'The default branch changed during setup. Try creating the build PR again.')
+    files=generate(source)
+  }finally{
+    if(refreshed)fs.rmSync(source,{recursive:true,force:true})
+  }
   const tree=await request('git/trees/'+parent.commit.tree.sha+'?recursive=1')
   check(!tree.tree.some(({path})=>/(^|\/)(\.env|credentials\.json|service-account[^/]*\.json)$/.test(path)), 'Remove tracked .env or credential files before publishing a container. Rotate any credentials that were committed.')
   check(!tree.truncated&&!tree.tree.some(t=>Object.hasOwn(files,t.path)),'RunAtlas files already exist. Check Actions in GitHub.')

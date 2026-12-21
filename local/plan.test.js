@@ -33,6 +33,34 @@ for(const name of python){
   })
 }
 test('Spring Boot',()=>assert.equal(plan(path.join(__dirname,'../samples/spring')).info.framework,'Spring Boot'))
+test('hosted Node.js plans can install without a lockfile and run a declared JavaScript entry',async t=>{
+  const pkg={main:'./src/service.cjs',dependencies:{express:'^5.0.0'}}
+  const dir=fixture(t,{})
+  const tree=[
+    {path:'src/service.cjs',type:'blob',mode:'100644'},
+    {path:'package.json',type:'blob',mode:'100644',size:JSON.stringify(pkg).length,sha:'b'.repeat(40)}
+  ]
+  const imported=await require('./manifest').snapshot(dir,{full_name:'user/example',default_branch:'main'}, {account:{id:1}},async route=>{
+    if(route.endsWith('/commits/main'))return {sha:'a'.repeat(40)}
+    if(route.includes('/git/trees/'))return {tree}
+    assert.match(route,/git\/blobs\/b{40}$/)
+    return {content:Buffer.from(JSON.stringify(pkg)).toString('base64')}
+  })
+  const source=path.join(dir,'imports',imported.source)
+  const result=plan(source,{},true)
+  assert.equal(result.info.framework,'Express')
+  assert.equal(result.info.port,3000)
+  assert.match(result.dockerfile,/RUN npm install --no-audit --no-fund/)
+  assert.match(result.dockerfile,/CMD \["node","\.\/src\/service\.cjs"\]/)
+  assert.throws(()=>plan(source),/package-lock/)
+  fs.writeFileSync(path.join(source,'package-lock.json'),'{}')
+  assert.match(plan(source,{},true).dockerfile,/RUN npm ci --no-audit --no-fund/)
+})
+test('hosted Laravel plans can install without a Composer lockfile',t=>{
+  const app=fixture(t,{'artisan':'artisan','composer.json':'{"require":{"laravel/framework":"^13.0"}}'})
+  assert.match(plan(app,{},true).dockerfile,/composer install --no-dev/)
+  assert.throws(()=>plan(app),/composer.lock/)
+})
 test('Python web recipes add servers and reject remote requirement sources',t=>{
   const flask=plan(fixture(t,{'app.py':'app=1','requirements.txt':'Flask>=3.1,<4'}))
   assert.equal(flask.info.framework,'Flask')

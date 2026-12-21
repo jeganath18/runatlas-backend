@@ -1,6 +1,6 @@
 # Framework deployment examples
 
-These upstream projects are useful for checking the generated container recipes. Import a copy you own with the application files at its root. Generate the build PR, merge it, and wait for the commit-specific image in GitHub Container Registry before deploying.
+These upstream projects are useful for checking the generated container recipes. For the hosted console, follow the [step-by-step RunAtlas examples](https://runatlas.tech/docs/#examples). Import a copy you own with the application files at its root. Merge the generated build PR and RunAtlas will deploy after GitHub Actions publishes the image.
 
 The examples below returned HTTP 200 in disposable ARM64 containers under the hosted plan's CPU and memory limits. The ASP.NET Core and Laravel examples also ran under gVisor on the Mumbai EC2 host. Example preparation is listed for layouts that require small changes or generated lockfiles.
 
@@ -21,6 +21,7 @@ The examples below returned HTTP 200 in disposable ARM64 containers under the ho
 ## Deployment requirements
 
 - The hosted plan uses one HTTP container with 256 MiB RAM, no outbound network access, and no persistent storage. Applications that depend on remote databases, third-party APIs, or persistent files need a different hosting configuration.
-- Choose a health path that returns a successful response without authentication. Servers must listen on all container interfaces. Set the internal port to the value your app uses.
+- The hosted console checks `/` and determines the container port from the generated recipe or Dockerfile. Servers must listen on all container interfaces and use the port supplied to the app. The health endpoint must respond successfully without authentication.
+- Hosted npm and Composer builds can resolve dependencies when a lockfile is missing. Commit lockfiles for repeatable builds. Local automatic builds still require lockfiles for dependency installation.
 - Keep credentials out of the source tree and image. A public repository can publish a private GHCR package. Use a temporary package-read token if required.
 - Use a project-specific Dockerfile for monorepos, special operating-system dependencies, or build conventions outside the generated recipes.
