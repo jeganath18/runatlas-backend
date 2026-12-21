@@ -34,7 +34,7 @@ function poll(credentials,url,data){
 }
 function proxy(req,res,options){
   const headers={...req.headers}
-  for(const key of ['connection','upgrade','proxy-authorization','proxy-connection','transfer-encoding','forwarded','x-forwarded-for','x-forwarded-host','x-forwarded-proto','x-atlas-instance'])delete headers[key]
+  for(const key of ['connection','upgrade','proxy-authorization','proxy-connection','transfer-encoding','forwarded','x-forwarded-for','x-forwarded-host','x-forwarded-proto','x-atlas-instance','x-atlas-runtime-operation'])delete headers[key]
   const dest=options.cert?https:require('node:http')
   const upstream=dest.request({...options,method:req.method,path:req.url,headers:{...headers,...options.headers},timeout:30000},r=>{
     res.writeHead(r.statusCode,r.headers);r.pipe(res)

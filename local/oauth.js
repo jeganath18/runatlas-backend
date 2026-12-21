@@ -75,7 +75,7 @@ function attach(app,issue,{config=credentials,exchange=redeem}={}){
     const item=tickets.get(digest(code))
     if(!item||item.until<=Date.now()||(item.challenge&& (typeof verifier!=='string'||digest(verifier)!==item.challenge)))return res.sendStatus(401)
     tickets.delete(digest(code))
-    res.json(issue(item.session))
+    res.json(issue(item.session,req,res))
   })
 }
 module.exports={attach,frontend}

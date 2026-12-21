@@ -65,30 +65,43 @@ function review(db,id,decision,admin,now=Date.now()){
   }
   Object.assign(o,{state:decision==='approve'?'approved':'rejected',reviewed:now,admin})
 }
+const removing=new WeakSet()
+async function removeProject(db,cloud,dir,save,p){
+  check(db.projects.includes(p),'Project no longer exists')
+  const jobs=db.jobs.filter(j=>j.slug===p.slug)
+  check(!removing.has(p)&&!p.stopping&&jobs.every(j=>['RUNNING','FAILED','STOPPED'].includes(j.status)),'Wait for the current deployment or cleanup to finish')
+  removing.add(p)
+  try{
+    p.removing=true
+    save()
+    for(const j of jobs)await cloud.remove(j.id)
+    if(/^[a-f0-9-]{36}$/.test(p.source))fs.rmSync(path.join(dir,'imports',p.source),{recursive:true,force:true})
+    for(const j of jobs)cloud.scheduler.run("DELETE FROM jobs WHERE id=? AND status IN ('failed','stopped')",j.id)
+    db.domains=db.domains.filter(d=>d.projectId!==p.id)
+    db.jobs=db.jobs.filter(j=>j.slug!==p.slug)
+    db.projects=db.projects.filter(v=>v.id!==p.id)
+    save()
+  }finally{removing.delete(p)}
+}
 async function expire(db,cloud,dir,save,now=Date.now()){
   for(const p of [...db.projects]){
     const term=status(db,p,now)
     if(!p.removing&&!term.expired&&(term.expiresAt||p.grandfathered||Date.parse(p.createdAt)+7*DAY>now))continue
     if(!p.removing&&term.expired&&!p.active&&Date.parse(p.createdAt)>term.expiresAt&&Date.parse(p.createdAt)+DAY>now)continue
-    const jobs=db.jobs.filter(j=>j.slug===p.slug)
-    if(jobs.some(j=>!['RUNNING','FAILED','STOPPED'].includes(j.status)))continue
-    p.removing=true
-    save()
+    if(removing.has(p)||p.stopping||db.jobs.some(j=>j.slug===p.slug&&!['RUNNING','FAILED','STOPPED'].includes(j.status)))continue
     try{
-      for(const j of jobs)await cloud.remove(j.id)
-      if(/^[a-f0-9-]{36}$/.test(p.source))fs.rmSync(path.join(dir,'imports',p.source),{recursive:true,force:true})
-      for(const j of jobs)cloud.scheduler.run("DELETE FROM jobs WHERE id=? AND status IN ('failed','stopped')",j.id)
-      db.domains=db.domains.filter(d=>d.projectId!==p.id)
-      db.jobs=db.jobs.filter(j=>j.slug!==p.slug)
-      db.projects=db.projects.filter(v=>v.id!==p.id)
-      save()
+      await removeProject(db,cloud,dir,save,p)
     }catch{console.error('Expiration pending agent cleanup',p.id)}
   }
+}
+function prices(){
+  const amount=Number(process.env.ATLAS_PRICE_INR)
+  return {amount:Number.isSafeInteger(amount)&&amount>0?amount:1399,amountUsd:15,contact:process.env.ATLAS_SALES_EMAIL}
 }
 function attach(app,db,cloud,dir,save){
   const cfg=cloud.config
   const admin=req=>cfg.users.includes(req.session.account.id)
-  const amount=Number(process.env.ATLAS_PRICE_INR)
+  const pricing=prices(),{amount}=pricing
   const upi=process.env.ATLAS_UPI_ID,payee=process.env.ATLAS_PAYEE
   const enabled=!!(upi&&payee&&Number.isSafeInteger(amount)&&amount>0)
   db.payments??=[]
@@ -100,7 +113,7 @@ function attach(app,db,cloud,dir,save){
   app.get('/billing',(req,res)=>{
     const available=enabled&&hasRoom(db,'github:'+req.session.account.id)
     res.json({
-    paidUntil:db.subscriptions?.['github:'+req.session.account.id]||null,amount,enabled:available,upi:available?upi:null,payee:available?payee:null,contact:process.env.ATLAS_SALES_EMAIL,
+    ...pricing,paidUntil:db.subscriptions?.['github:'+req.session.account.id]||null,enabled:available,upi:available?upi:null,payee:available?payee:null,
     admin:admin(req),orders:db.payments.filter(o=>admin(req)||o.key.startsWith('github:'+req.session.account.id+':')).slice(-100)
   })})
   app.post('/billing/:id/review',(req,res)=>{
@@ -124,4 +137,4 @@ function attach(app,db,cloud,dir,save){
   setInterval(sweep,30000).unref()
   setImmediate(sweep)
 }
-module.exports={attach,activate,status,assertSlot,expire,checkout,review,month}
+module.exports={attach,activate,status,assertSlot,expire,removeProject,checkout,review,month,prices}

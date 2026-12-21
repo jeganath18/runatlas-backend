@@ -35,6 +35,23 @@ function emulation(image,override){
   check(Array.isArray(args)&&args.length&&args.every(a=>typeof a==='string')&&args[0].startsWith('/'),'QEMU requires an absolute executable')
   return args
 }
+function runtimeLogs(id){
+  check(/^[a-f0-9-]{36}$/.test(id),'Invalid runtime')
+  return new Promise((resolve,reject)=>{
+    const child=require('node:child_process').spawn('docker',['logs','--timestamps','--tail','100','atlas-'+id])
+    let output=Buffer.alloc(0)
+    const collect=chunk=>{output=Buffer.concat([output,chunk]).subarray(-48*1024)}
+    child.stdout.on('data',collect)
+    child.stderr.on('data',collect)
+    const timer=setTimeout(()=>child.kill(),5000)
+    child.once('error',reject)
+    child.once('close',code=>{
+      clearTimeout(timer)
+      if(code===0)resolve(output.toString('utf8'))
+      else reject(Error('Container logs are temporarily unavailable'))
+    })
+  })
+}
 class Agent {
   constructor(registry){this.registry=registry;this.emulated=new Set();this.jobs=new Map();this.state=new Map();this.busy=new Set()}
   reports(){return Object.fromEntries(Array.from(this.state,([id,value])=>[this.emulated.has(id)?id+'-qemu':id,value]))}
@@ -98,6 +115,12 @@ async function main(){
       check(peer(req)==='atlas-control'&&Date.now()-last<45000,'Stale control plane')
       const job=agent.jobs.get(req.headers['x-atlas-instance'])
       check(job&&await new LocalComputeProvider().running(job),'Unavailable runtime')
+      if(req.method==='GET'&&req.url==='/_atlas/runtime-logs'&&req.headers['x-atlas-runtime-operation']==='logs'){
+        const output=await runtimeLogs(job.id)
+        res.writeHead(200,{'Content-Type':'text/plain; charset=utf-8','Cache-Control':'no-store'})
+        res.end(output)
+        return
+      }
       proxy(req,res,{hostname:job.bridgeIP,port:job.hostPort})
     }catch{res.writeHead(503);res.end()}
   }).listen(9444,ip)

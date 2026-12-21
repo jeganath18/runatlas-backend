@@ -12,14 +12,19 @@ const secret=()=>randomBytes(32).toString('hex')
 const hash=x=>createHash('sha256').update(String(x)).digest()
 const match=(a,b)=>timingSafeEqual(hash(a),hash(b))
 const loopback='127.0.0.1'
+const cookieName='__Host-atlas_session'
+const cookieOptions={secure:true,httpOnly:true,sameSite:'lax',path:'/'}
 const validSlug=s=>typeof s==='string' && /^[a-z][a-z0-9-]{0,60}[a-z0-9]$/.test(s)
 function create({dir,root,oauth,cloud,edgePort=80,provider=new LocalComputeProvider()}){
   check(cloud||process.env.NODE_ENV!=='production','Local mode only')
   fs.mkdirSync(dir,{recursive:true,mode:0o700})
   const key=path.join(dir,'login')
   if(!fs.existsSync(key))fs.writeFileSync(key,secret(),{mode:0o600,flag:'wx'})
-  const passwordHash=hash(fs.readFileSync(key,'utf8').trim())
-  const sessions=new Map()
+  const loginSecret=fs.readFileSync(key,'utf8').trim()
+  const passwordHash=hash(loginSecret)
+  const production=!!cloud&&process.env.NODE_ENV==='production'
+  const sessionMs=production?7*86400000:3600000
+  const sessions=require('./sessions').sessionStore(dir,Buffer.from(loginSecret,'utf8'),production)
   const state=path.join(dir,'state.json')
   const db=cloud?cloud.read():fs.existsSync(state)?JSON.parse(fs.readFileSync(state)):{projects:[],jobs:[],domains:[]}
   const save=()=>{
@@ -31,6 +36,7 @@ function create({dir,root,oauth,cloud,edgePort=80,provider=new LocalComputeProvi
   const plans=require('../cloud/plans')
   const app=express()
   const limits=new Map()
+  const logReads=new Set()
   if(hosted){
     setInterval(()=>limits.clear(),60000).unref()
     app.use((req,res,next)=>{
@@ -47,20 +53,30 @@ function create({dir,root,oauth,cloud,edgePort=80,provider=new LocalComputeProvi
     const origin=req.headers.origin
     if(!['127.0.0.1','localhost'].includes(req.hostname))return res.sendStatus(403)
     if(origin){
-      if(origin!==require('./oauth').frontend)return res.sendStatus(403)
+      const publicPlans=production&&origin==='https://runatlas.tech'&&req.method==='GET'&&req.path==='/plans'
+      if(origin!==require('./oauth').frontend&&!publicPlans)return res.sendStatus(403)
+      res.vary('Origin')
       res.set({'Access-Control-Allow-Origin':origin,'Access-Control-Allow-Headers':'Content-Type,Authorization','Access-Control-Allow-Methods':'GET,POST,DELETE,OPTIONS'})
+      if(!publicPlans)res.set('Access-Control-Allow-Credentials','true')
       if(req.method==='OPTIONS')return res.sendStatus(204)
     }
     res.set({'Cache-Control':'no-store','Referrer-Policy':'no-referrer','X-Content-Type-Options':'nosniff'})
     next()
   },express.json({limit:'8kb'}))
-  function issue(session){
+  function issue(session,req,res){
     const token=secret()
-    sessions.set(hash(token).toString('hex'),{...session,until:Date.now()+3600000})
-    return {token,account:session.account,privateAccess:session.privateAccess,expiresIn:3600,plan:'free'}
+    sessions.set(hash(token).toString('hex'),{...session,until:Date.now()+sessionMs})
+    const result={account:session.account,privateAccess:session.privateAccess,expiresIn:sessionMs/1000,plan:'free'}
+    if(production&&req?.get('Origin')===require('./oauth').frontend){
+      const previous=req.headers.cookie?.match(/(?:^|; *)__Host-atlas_session=([a-f0-9]{64})(?:;|$)/)?.[1]
+      if(previous)sessions.delete(hash(previous).toString('hex'))
+      res.cookie(cookieName,token,{...cookieOptions,maxAge:sessionMs})
+      return result
+    }
+    return {...result,token}
   }
-  setInterval(()=>{for(const [k,v] of sessions)if(v.until<=Date.now())sessions.delete(k)},60000).unref()
-  app.get('/plans',(_req,res)=>res.json({amount:Number(process.env.ATLAS_PRICE_INR)||null,contact:process.env.ATLAS_SALES_EMAIL}))
+  setInterval(()=>sessions.sweep(Date.now()),60000).unref()
+  app.get('/plans',(_req,res)=>res.json(plans.prices()))
   app.get('/healthz',(_req,res)=>res.json({ok:true}))
   require('./oauth').attach(app,issue,oauth)
   app.post('/login',(req,res)=>{
@@ -69,7 +85,13 @@ function create({dir,root,oauth,cloud,edgePort=80,provider=new LocalComputeProvi
     res.json(issue({}))
   })
   app.use((req,res,next)=>{
-    const token=req.get('authorization')?.match(/^Bearer ([a-f0-9]{64})$/)?.[1]
+    const bearer=req.get('authorization')?.match(/^Bearer ([a-f0-9]{64})$/)?.[1]
+    const cookie=production&&req.headers.cookie?.match(/(?:^|; *)__Host-atlas_session=([a-f0-9]{64})(?:;|$)/)?.[1]
+    const webOrigin=req.get('Origin')===require('./oauth').frontend
+    const useCookie=cookie&&(webOrigin||!bearer)
+    if(useCookie&&!['GET','HEAD'].includes(req.method)&&!webOrigin)return res.sendStatus(403)
+    const token=useCookie?cookie:bearer
+    if(!token)return res.sendStatus(401)
     req.key=hash(token).toString('hex')
     req.session=sessions.get(req.key)
     if(!(req.session?.until>Date.now()))return res.sendStatus(401)
@@ -78,7 +100,11 @@ function create({dir,root,oauth,cloud,edgePort=80,provider=new LocalComputeProvi
   })
   if(hosted)plans.attach(app,db,cloud,dir,save)
   app.get('/me',(req,res)=>res.json({account:req.session.account,privateAccess:req.session.privateAccess,plan:'free'}))
-  app.post('/logout',(req,res)=>{sessions.delete(req.key);res.sendStatus(204)})
+  app.post('/logout',(req,res)=>{
+    sessions.delete(req.key)
+    if(production)res.clearCookie(cookieName,cookieOptions)
+    res.sendStatus(204)
+  })
   if(cloud)app.get('/cloud/capacity',(req,res)=>{
     const scheduler=cloud.scheduler
     const pools=cloud.config.pools.map(p=>{
@@ -199,6 +225,23 @@ function create({dir,root,oauth,cloud,edgePort=80,provider=new LocalComputeProvi
     const result=await require('./workflow').propose(req.session,req.project,dir)
     res.status(201).json(result)
   })
+  if(hosted)app.delete('/projects/:slug',async(req,res)=>{
+    const p=req.project
+    check(req.body?.confirm===p.slug,'Confirm the project slug')
+    await plans.removeProject(db,cloud,dir,save,p)
+    res.sendStatus(204)
+  })
+  if(hosted)app.get('/projects/:slug/logs',async(req,res)=>{
+    const p=req.project,j=job(p.active)
+    if(!j||j.status!=='RUNNING'||p.removing||p.stopping)return res.sendStatus(404)
+    if(logReads.has(j.id))return res.sendStatus(429)
+    logReads.add(j.id)
+    try{
+      const output=await cloud.logs(j.id)
+      if(p.active!==j.id||p.removing||p.stopping)return res.sendStatus(404)
+      res.json({output})
+    }finally{logReads.delete(j.id)}
+  })
   app.post('/projects/:slug/deployments',(req,res)=>{
     const {slug}=req.project
     if(db.jobs.some(j=>j.slug===slug&&pending(j)))return res.sendStatus(409)
@@ -228,7 +271,7 @@ function create({dir,root,oauth,cloud,edgePort=80,provider=new LocalComputeProvi
   })
   app.post('/projects/:slug/stop',async(req,res)=>{
     const p=req.project,j=job(p.active)
-    if(!j||db.jobs.some(x=>x.slug===p.slug&&pending(x)))return res.sendStatus(409)
+    if(!j||p.removing||db.jobs.some(x=>x.slug===p.slug&&pending(x)))return res.sendStatus(409)
     p.stopping=true
     try{await provider.remove(j.id)}finally{delete p.stopping}
     if(p.active===j.id)delete p.active

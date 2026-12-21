@@ -84,7 +84,7 @@ test('public sign in, private import, owner isolation and admin billing authoriz
   const fs=require('fs')
   const dir=fs.mkdtempSync(require('path').join(require('os').tmpdir(),'billing-'))
   const db={jobs:[],projects:[],domains:[]}
-  const cloud={config:{publicLaunch:true,published:true,registry:'ghcr.io/runatlas/managed',users:[42]},read:()=>db,save(){},start(){}}
+  const cloud={config:{publicLaunch:true,published:true,registry:'ghcr.io/runatlas/managed',users:[42]},read:()=>db,save(){},start(){},remove:async()=>{},scheduler:{run(){}},logs:async id=>id==='active'?'runtime output':''}
   const oauth={config:()=>({client_id:'test'}),exchange:async(cfg,code)=>({access_token:code,scope:'repo,read:user'})}
   t.mock.method(github,'account',async access=>({id:Number(access),login:'user'+access}))
   t.mock.method(github,'authorize',async()=>({owner:{id:10},permissions:{admin:true},full_name:'user10/site',id:123,default_branch:'main',private:true}))
@@ -94,7 +94,7 @@ test('public sign in, private import, owner isolation and admin billing authoriz
   t.after(()=>{server.close();fs.rmSync(dir,{recursive:true,force:true})})
   await require('events').once(server,'listening')
   const base='http://127.0.0.1:'+server.address().port
-  const call=(route,token,data)=>fetch(base+route,{method:data?'POST':'GET',headers:{'content-type':'application/json',authorization:'Bearer '+token},body:JSON.stringify(data)})
+  const call=(route,token,data,method=data?'POST':'GET')=>fetch(base+route,{method,headers:{'content-type':'application/json',authorization:'Bearer '+token},body:JSON.stringify(data)})
   async function login(id){
     const r=await fetch(base+'/auth/github/start?client=postman&access=private',{redirect:'manual'})
     const params=new URL(r.headers.get('location')).searchParams
@@ -110,4 +110,19 @@ test('public sign in, private import, owner isolation and admin billing authoriz
   assert.equal((await call('/projects/example/deployments',second)).status,404)
   assert.equal((await call('/billing/123/review',second,{decision:'approve'})).status,403)
   assert.equal((await (await call('/billing',admin)).json()).admin,true)
+  assert.equal((await call('/projects/example','',{confirm:'example'},'DELETE')).status,401)
+  assert.equal((await call('/projects/example',second,{confirm:'example'},'DELETE')).status,404)
+  assert.equal((await call('/projects/example/logs',second)).status,404)
+  assert.equal((await call('/projects/example/logs',first)).status,404)
+  const project=db.projects[0]
+  project.active='active'
+  db.jobs.push({id:'active',slug:'example',status:'RUNNING'})
+  db.domains.push({projectId:project.id})
+  activate(db,project)
+  const trial=status(db,project).expiresAt
+  assert.deepEqual(await (await call('/projects/example/logs',first)).json(),{output:'runtime output'})
+  assert.equal((await call('/projects/example',first,{confirm:'wrong'},'DELETE')).status,400)
+  assert.equal((await call('/projects/example',first,{confirm:'example'},'DELETE')).status,204)
+  assert.equal(db.jobs.length+db.projects.length+db.domains.length,0)
+  assert.equal(status(db,project).expiresAt,trial)
 })

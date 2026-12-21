@@ -3,6 +3,7 @@ const {fork}=require('node:child_process')
 const path=require('node:path')
 const {setTimeout:wait}=require('node:timers/promises')
 const {X509Certificate}=require('node:crypto')
+const https=require('node:https')
 const {check}=require('../local/plan')
 const {normalize}=require('../local/domains')
 const {providers}=require('./providers')
@@ -187,6 +188,33 @@ class CloudRuntime {
     }
     throw Error('Agent cleanup not yet acknowledged')
   }
+  agentConnection(node){
+    return {...this.credentials,hostname:node.address,port:9444,agent:false,
+      checkServerIdentity:(host,cert)=>cert.subject.CN===node.id&&new X509Certificate(cert.raw).checkIP(node.address)?undefined:Error('Agent identity mismatch')}
+  }
+  async logs(id){
+    const node=this.scheduler.route(id)
+    const group=node&&this.members.get(node.pool)
+    check(group?.until>Date.now()&&group.ids.includes(node.instance),'Runtime is unavailable')
+    return new Promise((resolve,reject)=>{
+      const request=https.get({...this.agentConnection(node),path:'/_atlas/runtime-logs',
+        headers:{'x-atlas-instance':id,'x-atlas-runtime-operation':'logs'},signal:AbortSignal.timeout(8000)},response=>{
+        let bytes=0
+        const chunks=[]
+        response.on('data',chunk=>{
+          bytes+=chunk.length
+          if(bytes>64*1024)response.destroy(Error('Log response is too large'))
+          else chunks.push(chunk)
+        })
+        response.on('error',reject)
+        response.on('end',()=>{
+          if(response.statusCode!==200)reject(Error('Runtime logs are unavailable'))
+          else resolve(Buffer.concat(chunks).toString('utf8'))
+        })
+      })
+      request.on('error',()=>reject(Error('Runtime logs are unavailable')))
+    })
+  }
   route(db,host){
     const suffix='.'+this.config.base
     const domain=db.domains.find(d=>d.hostname===host&&domains.valid(d))
@@ -212,8 +240,7 @@ class CloudRuntime {
         route.domain.tlsStatus='issued';this.save(db)
       }
       const {node,id}=route
-      proxy(req,res,{...this.credentials,hostname:node.address,port:9444,agent:false,
-        checkServerIdentity:(host,cert)=>cert.subject.CN===node.id&&new X509Certificate(cert.raw).checkIP(node.address)?undefined:Error('Agent identity mismatch'),
+      proxy(req,res,{...this.agentConnection(node),
         headers:{'x-atlas-instance':id}})
     }catch{res.writeHead(404);res.end()}
   }
