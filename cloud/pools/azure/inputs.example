@@ -1,0 +1,9 @@
+subscription_id = "REPLACE_SUBSCRIPTION"
+region = "eastus"
+resource_group = "REPLACE_GROUP"
+private_subnet_id = "REPLACE_SUBNET_RESOURCE_ID"
+ssh_public_key = "REPLACE_PUBLIC_KEY_ONLY"
+pools = {
+  atlas-arm64 = { image_id = "REPLACE_ARM_IMAGE_ID", sku = "REPLACE_ARM_SKU" }
+  atlas-amd64 = { image_id = "REPLACE_X86_IMAGE_ID", sku = "REPLACE_X86_SKU" }
+}
