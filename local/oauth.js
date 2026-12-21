@@ -42,7 +42,7 @@ function attach(app,issue,{config=credentials,exchange=redeem}={}){
     const postman=req.query.client==='postman'
     const challenge=req.query.challenge
     if(!postman && !/^[\w-]{43}$/.test(challenge||''))return res.sendStatus(400)
-    const workflowAccess=req.query.access==='workflow'
+    const workflowAccess=req.query.access==='workflow'||(production&&!postman)
     const privateAccess=workflowAccess||req.query.access==='private'
     flows.set(state,{verifier,binding:digest(binding),challenge,postman,privateAccess,workflowAccess,until:Date.now()+600000})
     res.cookie('atlas_flow',binding,{path:'/auth/github/callback',httpOnly:true,secure:production,sameSite:'lax',maxAge:600000})
@@ -62,9 +62,12 @@ function attach(app,issue,{config=credentials,exchange=redeem}={}){
       const account=await github.account(data.access_token)
       if(production&&process.env.ATLAS_PUBLIC!=='true'&&!process.env.ATLAS_TRUSTED_USERS?.split(',').includes(String(account.id)))return res.redirect(frontend+'/login?access=invite')
       const ticket=random()
-      const privateAccess=flow.privateAccess && data.scope?.split(/[, ]+/).includes('repo')===true
+      const scopes=data.scope?.split(/[, ]+/)||[]
+      const privateAccess=flow.privateAccess&&scopes.includes('repo')
+      const workflowAccess=flow.workflowAccess&&privateAccess&&scopes.includes('workflow')
+      if(production&&!flow.postman&&!workflowAccess)return res.redirect(frontend+'/login?access=permissions')
       tickets.set(digest(ticket),{until:Date.now()+90000,challenge:flow.postman?null:flow.challenge,
-        session:{account,access:data.access_token,privateAccess,workflowAccess:flow.workflowAccess&&data.scope?.split(/[, ]+/).includes('workflow')}})
+        session:{account,access:data.access_token,privateAccess,workflowAccess}})
       if(flow.postman)return res.type('text/plain').send('GitHub authorization complete. Paste this single-use code into your private Postman loginCode variable within 90 seconds. Do not share it.\n\n'+ticket)
       res.redirect(frontend+'/auth/callback#'+ticket)
     }catch{return res.status(502).send('GitHub sign-in failed. Check the OAuth App credentials and callback URL, then retry.')}

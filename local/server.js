@@ -67,7 +67,7 @@ function create({dir,root,oauth,cloud,edgePort=80,provider=new LocalComputeProvi
   function issue(session,req,res){
     const token=secret()
     sessions.set(hash(token).toString('hex'),{...session,until:Date.now()+sessionMs})
-    const result={account:session.account,privateAccess:session.privateAccess,expiresIn:sessionMs/1000,plan:'free'}
+    const result={account:session.account,privateAccess:session.privateAccess,workflowAccess:session.workflowAccess===true,expiresIn:sessionMs/1000,plan:'free'}
     if(production&&req?.get('Origin')===require('./oauth').frontend){
       const previous=req.headers.cookie?.match(/(?:^|; *)__Host-atlas_session=([a-f0-9]{64})(?:;|$)/)?.[1]
       if(previous)sessions.delete(hash(previous).toString('hex'))
@@ -101,9 +101,9 @@ function create({dir,root,oauth,cloud,edgePort=80,provider=new LocalComputeProvi
   })
   if(hosted)plans.attach(app,db,cloud,dir,save)
   app.get('/me',(req,res)=>{
-    const {account,privateAccess}=req.session
+    const {account,privateAccess,workflowAccess}=req.session
     const access=hosted?plans.accountPlan(db,'github:'+account?.id):{plan:'free',paidUntil:null,activeLimit:null}
-    res.json({account,privateAccess,...access,importLimit:hosted?hostedImportLimit:null})
+    res.json({account,privateAccess,workflowAccess:workflowAccess===true,...access,importLimit:hosted?hostedImportLimit:null})
   })
   app.post('/logout',(req,res)=>{
     sessions.delete(req.key)
@@ -144,6 +144,10 @@ function create({dir,root,oauth,cloud,edgePort=80,provider=new LocalComputeProvi
           if(hosted){
             check(repo.owner.id===session.account.id&&repo.permissions.admin,'Repository ownership changed')
             const next=await require('./manifest').snapshot(dir,repo,session,github.api)
+            if(j.expectedCommit&&next.github.sha!==j.expectedCommit){
+              fs.rmSync(path.join(dir,'imports',next.source),{recursive:true,force:true})
+              throw Error('The default branch moved. Review the latest image and deploy manually.')
+            }
             const prev=p.source
             Object.assign(p,next);save()
             if(/^[a-f0-9-]{36}$/.test(prev))fs.rmSync(path.join(dir,'imports',prev),{recursive:true,force:true})
@@ -180,6 +184,30 @@ function create({dir,root,oauth,cloud,edgePort=80,provider=new LocalComputeProvi
     }else if(j.status==='QUEUED')enqueue(j)
     else {j.failureStage=j.status;j.error='Worker interrupted';j.retryable=true;j.cleanupRequired=true;change(j,'FAILED')}
   }
+  function deploymentOptions(body={}){
+    const {healthPath='/',port,architecture,packageToken}=body
+    check(!architecture||['amd64','arm64'].includes(architecture),'Invalid architecture')
+    check(port==null||(Number.isInteger(port)&&port>0&&port<65536),'Invalid container port')
+    check(typeof healthPath==='string'&&/^\/[a-zA-Z0-9_./-]{0,150}$/.test(healthPath),'Invalid healthPath')
+    check(!packageToken||(hosted&&typeof packageToken==='string'&&/^ghp_[a-zA-Z0-9]{30,100}$/.test(packageToken)),'Use a classic read:packages token')
+    return {options:{healthPath,port,architecture},packageToken}
+  }
+  function startDeployment(p,key,session,options,packageToken,expectedCommit,watch){
+    const {slug}=p
+    check(db.projects.includes(p)&&!db.jobs.some(j=>j.slug===slug&&pending(j)),'A deployment is already in progress')
+    if(hosted){
+      check(!p.stopping,'Stop in progress')
+      plans.assertSlot(db,p)
+      check(db.jobs.filter(pending).length<5,'Deployment queue full')
+      check(db.jobs.filter(j=>j.slug===slug&&Date.parse(j.createdAt)>Date.now()-3600000).length<12,'Hourly deployment limit reached')
+    }
+    const j={id:randomUUID(),slug,createdAt:now(),options,expectedCommit,events:[]}
+    if(packageToken)cloud.packageAuth.set(j.id,Buffer.from(session.account.login+':'+packageToken).toString('base64'))
+    if(watch)Object.assign(watch,{state:'queued',jobId:j.id})
+    db.jobs.push(j);change(j,'QUEUED');enqueue(j,key)
+    return j
+  }
+  const autoBuild=hosted&&require('./auto-build').createAutoBuild({db,dir,sessions,save,startDeployment})
   const visible=(req,p)=>p && (p.github ? p.github.userId===req.session.account?.id : !req.session.account)
   app.use('/github',(req,res,next)=>req.session.account?next():res.sendStatus(401))
   app.get('/github/app/status',async(req,res)=>{
@@ -191,7 +219,8 @@ function create({dir,root,oauth,cloud,edgePort=80,provider=new LocalComputeProvi
   })
   app.get('/github/repos',async(req,res)=>res.json(await github.list(req.session,Number(req.query.page||1))))
   app.post('/github/import',async(req,res)=>{
-    const {slug,repository,ref}=req.body||{}
+    const {slug,repository,ref,prepareBuild}=req.body||{}
+    const buildOptions=hosted&&prepareBuild===true?deploymentOptions(req.body):null
     check(validSlug(slug)&&(!cloud||slug!=='edge'),'Invalid or reserved slug')
     if(project(slug))return res.sendStatus(409)
     let meta
@@ -208,7 +237,13 @@ function create({dir,root,oauth,cloud,edgePort=80,provider=new LocalComputeProvi
       return res.sendStatus(409)
     }
     const p={id:randomUUID(),owner:'github:'+req.session.account.id,slug,...imported,createdAt:now()}
-    db.projects.push(p);save();res.status(201).json(p)
+    db.projects.push(p);save()
+    let build
+    if(buildOptions){
+      try{build=await autoBuild.prepare(p,req.session,req.key,buildOptions.options,buildOptions.packageToken)}
+      catch(error){build={state:'failed',error:error.message}}
+    }
+    res.status(201).json({...p,build})
   })
   app.get('/projects',(req,res)=>res.json(db.projects.filter(p=>visible(req,p)).map(p=>{
     const current=job(p.active)
@@ -216,7 +251,7 @@ function create({dir,root,oauth,cloud,edgePort=80,provider=new LocalComputeProvi
       url:current.url,framework:current.plan?.framework,architecture:current.plan?.architecture,
       serving:cloud?.route?!!cloud.route(db,p.slug+'.'+cloud.config.base):true
     }:null
-    return {...p,deployment,...(hosted?{term:plans.status(db,p)}:{})}
+    return {...p,deployment,...(hosted?{term:plans.status(db,p),build:autoBuild.summary(p)}:{})}
   })))
   app.post('/projects',(req,res)=>{
     if(req.session.account)return res.sendStatus(403)
@@ -234,9 +269,12 @@ function create({dir,root,oauth,cloud,edgePort=80,provider=new LocalComputeProvi
   })
   if(hosted)app.post('/projects/:slug/build-pr',async(req,res)=>{
     check(req.body?.confirm===req.project.github.repository,'Confirm the repository')
-    const result=await require('./workflow').propose(req.session,req.project,dir)
+    const {options,packageToken}=deploymentOptions(req.body)
+    const result=await autoBuild.prepare(req.project,req.session,req.key,options,packageToken)
     res.status(201).json(result)
   })
+  if(hosted)app.get('/projects/:slug/build-status',(req,res)=>res.json(autoBuild.summary(req.project)))
+  if(hosted)app.post('/projects/:slug/build-cancel',(req,res)=>res.json(autoBuild.cancel(req.project)))
   if(hosted)app.delete('/projects/:slug',async(req,res)=>{
     const p=req.project
     check(req.body?.confirm===p.slug,'Confirm the project slug')
@@ -255,25 +293,11 @@ function create({dir,root,oauth,cloud,edgePort=80,provider=new LocalComputeProvi
     }finally{logReads.delete(j.id)}
   })
   app.post('/projects/:slug/deployments',(req,res)=>{
-    const {slug}=req.project
-    if(db.jobs.some(j=>j.slug===slug&&pending(j)))return res.sendStatus(409)
-    if(hosted){
-      check(!req.project.stopping,'Stop in progress')
-      plans.assertSlot(db,req.project)
-      check(db.jobs.filter(j=>pending(j)).length<5,'Deployment queue full')
-      check(db.jobs.filter(j=>j.slug===slug&&Date.parse(j.createdAt)>Date.now()-3600000).length<12,'Hourly deployment limit reached')
-    }
-    const {healthPath='/',port,architecture}=req.body||{}
-    check(!architecture||['amd64','arm64'].includes(architecture),'Invalid architecture')
-    check(port==null||(Number.isInteger(port)&&port>0&&port<65536),'Invalid container port')
-    check(typeof healthPath==='string'&&/^\/[a-zA-Z0-9_./-]{0,150}$/.test(healthPath),'Invalid healthPath')
-    const j={id:randomUUID(),slug,createdAt:now(),options:{healthPath,port,architecture},events:[]}
-    if(hosted&&req.body?.packageToken){
-      const token=req.body.packageToken
-      check(typeof token==='string'&&/^ghp_[a-zA-Z0-9]{30,100}$/.test(token),'Use a classic read:packages token')
-      cloud.packageAuth.set(j.id,Buffer.from(req.session.account.login+':'+token).toString('base64'))
-    }
-    db.jobs.push(j);change(j,'QUEUED');enqueue(j,req.key);res.status(202).json(j)
+    if(db.jobs.some(j=>j.slug===req.project.slug&&pending(j)))return res.sendStatus(409)
+    const watch=hosted&&autoBuild.summary(req.project)
+    check(!watch||!['preparing','waiting-merge','waiting-build'].includes(watch.state),'Cancel the pending automatic deploy before deploying manually')
+    const {options,packageToken}=deploymentOptions(req.body||{})
+    res.status(202).json(startDeployment(req.project,req.key,req.session,options,packageToken))
   })
   app.get('/projects/:slug/deployments',(req,res)=>res.json(db.jobs.filter(j=>j.slug===req.project.slug)))
   app.get('/deployments/:id',(req,res)=>{

@@ -45,7 +45,7 @@ test('production browser cookies survive a controller restart and reject cross-o
   t.mock.method(github,'account',async()=>({id:12,login:'test'}))
   const {create}=require('./server')
   const cloud={config:{publicLaunch:true,users:[]},read:()=>({jobs:[],projects:[],domains:[]}),save(){},start(){}}
-  const oauth={config:()=>({client_id:'test'}),exchange:async()=>({access_token:'mock-provider',scope:'read:user'})}
+  const oauth={config:()=>({client_id:'test'}),exchange:async()=>({access_token:'mock-provider',scope:'read:user repo workflow'})}
   async function listen(){
     const server=create({dir:directory,cloud,oauth}).app.listen(0,'127.0.0.1')
     servers.push(server)
@@ -56,7 +56,9 @@ test('production browser cookies survive a controller restart and reject cross-o
   const verifier=randomBytes(32).toString('base64url')
   const challenge=createHash('sha256').update(verifier).digest('base64url')
   const start=await fetch(first.url+'/auth/github/start?challenge='+challenge,{redirect:'manual'})
-  const flow=new URL(start.headers.get('location')).searchParams.get('state')
+  const authorization=new URL(start.headers.get('location')).searchParams
+  assert.equal(authorization.get('scope'),'read:user repo workflow')
+  const flow=authorization.get('state')
   const callback=await fetch(first.url+'/auth/github/callback?state='+flow+'&code=fake',{redirect:'manual',headers:{cookie:start.headers.get('set-cookie').split(';')[0]}})
   const code=new URL(callback.headers.get('location')).hash.slice(1)
   const exchange=await fetch(first.url+'/auth/github/exchange',{method:'POST',headers:{origin,'content-type':'application/json'},body:JSON.stringify({code,verifier})})

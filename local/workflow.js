@@ -19,6 +19,14 @@ async function propose(session,p,dir){
   const meta=await github.authorize(session,p.github.repository)
   check(meta.id===p.github.repositoryId&&meta.owner.id===session.account.id&&meta.permissions.admin,'Repository owner required')
   const request=(route,data)=>api('repos/'+meta.full_name+'/'+route,session.access,data)
+  const head='runatlas/build-'+p.id.slice(0,8)
+  const summary=pr=>{
+    check(Number.isSafeInteger(pr.number)&&pr.number>0,'GitHub did not return a pull request number')
+    return {number:pr.number,branch:meta.default_branch,url:'https://github.com/'+meta.full_name+'/pull/'+pr.number}
+  }
+  const query=new URLSearchParams({state:'open',head:meta.owner.login+':'+head,base:meta.default_branch})
+  const existing=(await request('pulls?'+query)).find(pr=>pr.head?.ref===head&&pr.head.repo?.id===meta.id)
+  if(existing)return summary(existing)
   const parent=await request('commits/'+encodeURIComponent(meta.default_branch))
   check(parent.sha===p.github.sha,'Branch changed. Refresh with Deploy before creating a build PR.')
   const files=generate(path.join(dir,'imports',p.source))
@@ -27,9 +35,8 @@ async function propose(session,p,dir){
   check(!tree.truncated&&!tree.tree.some(t=>Object.hasOwn(files,t.path)),'RunAtlas files already exist. Check Actions in GitHub.')
   const next=await request('git/trees',{base_tree:parent.commit.tree.sha,tree:Object.entries(files).map(([path,content])=>({path,type:'blob',mode:'100644',content}))})
   const commit=await request('git/commits',{message:'Build RunAtlas images with GitHub Actions',parents:[parent.sha],tree:next.sha})
-  const head='runatlas/build-'+p.id.slice(0,8)
   await request('git/refs',{ref:'refs/heads/'+head,sha:commit.sha})
-  const pr=await request('pulls',{base:meta.default_branch,head,title:'Publish RunAtlas images to GitHub Container Registry',body:'Review the generated Dockerfile and excluded files before merging. Default branch pushes use GitHub Actions minutes and GHCR storage in this account. Check package visibility before using private code. After the run succeeds, deploy from RunAtlas.'})
-  return {url:pr.html_url}
+  const pr=await request('pulls',{base:meta.default_branch,head,title:'Publish RunAtlas images to GitHub Container Registry',body:'Review the generated Dockerfile and excluded files before merging. Default branch pushes use GitHub Actions minutes and GHCR storage in this account. RunAtlas waits for the merge commit to publish before starting the requested deployment. A private GHCR image requires package-read credentials.'})
+  return summary(pr)
 }
 module.exports={generate,propose}
