@@ -12,6 +12,7 @@ const secret=()=>randomBytes(32).toString('hex')
 const hash=x=>createHash('sha256').update(String(x)).digest()
 const match=(a,b)=>timingSafeEqual(hash(a),hash(b))
 const loopback='127.0.0.1'
+const hostedImportLimit=5
 const cookieName='__Host-atlas_session'
 const cookieOptions={secure:true,httpOnly:true,sameSite:'lax',path:'/'}
 const validSlug=s=>typeof s==='string' && /^[a-z][a-z0-9-]{0,60}[a-z0-9]$/.test(s)
@@ -99,7 +100,11 @@ function create({dir,root,oauth,cloud,edgePort=80,provider=new LocalComputeProvi
     next()
   })
   if(hosted)plans.attach(app,db,cloud,dir,save)
-  app.get('/me',(req,res)=>res.json({account:req.session.account,privateAccess:req.session.privateAccess,plan:'free'}))
+  app.get('/me',(req,res)=>{
+    const {account,privateAccess}=req.session
+    const access=hosted?plans.accountPlan(db,'github:'+account?.id):{plan:'free',paidUntil:null,activeLimit:null}
+    res.json({account,privateAccess,...access,importLimit:hosted?hostedImportLimit:null})
+  })
   app.post('/logout',(req,res)=>{
     sessions.delete(req.key)
     if(production)res.clearCookie(cookieName,cookieOptions)
@@ -193,19 +198,26 @@ function create({dir,root,oauth,cloud,edgePort=80,provider=new LocalComputeProvi
     if(cloud?.config.published){
       meta=await github.authorize(req.session,repository)
       check(meta.owner.id===req.session.account.id&&meta.permissions.admin,'Import your own GitHub repository')
-      check(!hosted||db.projects.filter(p=>p.github.userId===req.session.account.id).length<5,'Five imported projects per account')
+      check(!hosted||db.projects.filter(p=>p.github.userId===req.session.account.id).length<hostedImportLimit,'Five imported projects per account')
       check(!ref||ref===meta.default_branch,'Select the default branch for Actions builds')
     }
     if(cloud?.config.published)require('../cloud/published').registryFor(repository,cloud.config.registry)
     const imported=hosted?await require('./manifest').snapshot(dir,meta,req.session,github.api):await github.importRepo(dir,req.session,repository,ref)
-    if(project(slug)||hosted&&(db.projects.length>=100||db.projects.filter(v=>v.github.userId===req.session.account.id).length>=5||db.projects.some(v=>v.github.repositoryId===meta.id&&v.github.userId===req.session.account.id))){
+    if(project(slug)||hosted&&(db.projects.length>=100||db.projects.filter(v=>v.github.userId===req.session.account.id).length>=hostedImportLimit||db.projects.some(v=>v.github.repositoryId===meta.id&&v.github.userId===req.session.account.id))){
       fs.rmSync(path.join(dir,'imports',imported.source),{recursive:true,force:true})
       return res.sendStatus(409)
     }
     const p={id:randomUUID(),owner:'github:'+req.session.account.id,slug,...imported,createdAt:now()}
     db.projects.push(p);save();res.status(201).json(p)
   })
-  app.get('/projects',(req,res)=>res.json(db.projects.filter(p=>visible(req,p)).map(p=>hosted?{...p,term:plans.status(db,p)}:p)))
+  app.get('/projects',(req,res)=>res.json(db.projects.filter(p=>visible(req,p)).map(p=>{
+    const current=job(p.active)
+    const deployment=current?.status==='RUNNING'&&current.url&&!p.removing?{
+      url:current.url,framework:current.plan?.framework,architecture:current.plan?.architecture,
+      serving:cloud?.route?!!cloud.route(db,p.slug+'.'+cloud.config.base):true
+    }:null
+    return {...p,deployment,...(hosted?{term:plans.status(db,p)}:{})}
+  })))
   app.post('/projects',(req,res)=>{
     if(req.session.account)return res.sendStatus(403)
     const {slug,source}=req.body||{}

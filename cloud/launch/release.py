@@ -67,7 +67,7 @@ def bundle():
     print('Release packaged:',(working/'release.tgz').stat().st_size,'bytes',flush=True)
 def add_site(tar):
     site=root.parent/'launchpad-console/dist'
-    paths=[site/name for name in ('index.html','runatlas-white.png','runatlas-black.png','favicon-white.png','favicon-black.png','runatlas-social.png','robots.txt','sitemap.xml','docs/index.html')]
+    paths=[site/name for name in ('index.html','console.html','runatlas-white.png','runatlas-black.png','favicon-white.png','favicon-black.png','runatlas-social.png','robots.txt','sitemap.xml','docs/index.html','compare/index.html')]
     paths.extend(path for path in (site/'assets').iterdir() if path.suffix in ('.css','.js'))
     for path in paths:
         if path.is_symlink() or not path.is_file():raise ValueError(path)
@@ -97,9 +97,12 @@ test -f "$site_root/index.html"
 install -m 644 "$site_root/index.html" index.previous.html
 install -d -m 755 "$site_root/assets"
 install -m 644 site/assets/* "$site_root/assets/"
-install -d -m 755 "$site_root/docs"
+install -d -m 755 "$site_root/docs" "$site_root/compare"
 install -m 644 site/docs/index.html "$site_root/docs/.index.next"
 mv "$site_root/docs/.index.next" "$site_root/docs/index.html"
+install -m 644 site/compare/index.html "$site_root/compare/.index.next"
+mv "$site_root/compare/.index.next" "$site_root/compare/index.html"
+install -m 644 site/console.html "$site_root/console.html"
 install -m 644 site/*.png site/robots.txt site/sitemap.xml "$site_root/"
 install -m 644 site/index.html "$site_root/.index.next"
 mv "$site_root/.index.next" "$site_root/index.html"

@@ -13,10 +13,11 @@ jeganath.runatlas.tech {
 runatlas.tech, app.runatlas.tech {
     @console {
         host runatlas.tech
-        path /login /auth/* /dashboard /deployments /repositories
+        path /login /auth/* /dashboard /deployments /repositories /pricing
     }
     redir @console https://app.runatlas.tech{uri} 302
     redir /docs /docs/ 308
+    redir /compare /compare/ 308
     @consolePages path /login /auth/* /dashboard /deployments /repositories /pricing
     header @consolePages X-Robots-Tag "noindex"
     encode zstd gzip
@@ -24,11 +25,16 @@ runatlas.tech, app.runatlas.tech {
         X-Content-Type-Options nosniff
         Referrer-Policy no-referrer
         X-Frame-Options DENY
-        Cache-Control "no-cache"
     }
+    @page not path /assets/*
+    header @page Cache-Control "no-cache"
+    header /assets/* Cache-Control "public, max-age=31536000, immutable"
     root * /etc/caddy/site
+    rewrite @consolePages /console.html
+    rewrite / /index.html
     rewrite /docs/ /docs/index.html
-    try_files {path} /index.html
+    rewrite /compare/ /compare/index.html
+    try_files {path} =404
     file_server
 }
 

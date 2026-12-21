@@ -107,6 +107,18 @@ test('public sign in, private import, owner isolation and admin billing authoriz
   }
   const first=await login(10),second=await login(11),admin=await login(42)
   assert.equal((await call('/github/import',first,{slug:'example',repository:'user10/site'})).status,201)
+  const free=await (await call('/me',first)).json()
+  assert.equal(free.plan,'free')
+  assert.equal(free.importLimit,5)
+  assert.equal(free.activeLimit,1)
+  const paidUntil=Date.now()+86400000
+  db.subscriptions={'github:10':paidUntil}
+  const paid=await (await call('/me',first)).json()
+  assert.equal(paid.plan,'monthly')
+  assert.equal(paid.paidUntil,paidUntil)
+  assert.equal(paid.activeLimit,3)
+  assert.equal((await (await call('/me',second)).json()).plan,'free')
+  delete db.subscriptions
   assert.equal((await call('/projects/example/deployments',second)).status,404)
   assert.equal((await call('/billing/123/review',second,{decision:'approve'})).status,403)
   assert.equal((await (await call('/billing',admin)).json()).admin,true)
@@ -116,11 +128,14 @@ test('public sign in, private import, owner isolation and admin billing authoriz
   assert.equal((await call('/projects/example/logs',first)).status,404)
   const project=db.projects[0]
   project.active='active'
-  db.jobs.push({id:'active',slug:'example',status:'RUNNING'})
+  db.jobs.push({id:'active',slug:'example',status:'RUNNING',url:'https://example.apps.runatlas.tech',plan:{framework:'Express',architecture:'arm64'}})
   db.domains.push({projectId:project.id})
   activate(db,project)
   const trial=status(db,project).expiresAt
   assert.deepEqual(await (await call('/projects/example/logs',first)).json(),{output:'runtime output'})
+  assert.deepEqual((await (await call('/projects',first)).json())[0].deployment,
+    {url:'https://example.apps.runatlas.tech',framework:'Express',architecture:'arm64',serving:true})
+  assert.deepEqual(await (await call('/projects',second)).json(),[])
   assert.equal((await call('/projects/example',first,{confirm:'wrong'},'DELETE')).status,400)
   assert.equal((await call('/projects/example',first,{confirm:'example'},'DELETE')).status,204)
   assert.equal(db.jobs.length+db.projects.length+db.domains.length,0)

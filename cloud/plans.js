@@ -35,12 +35,18 @@ function hasRoom(db,owner,now=Date.now()){
   if(db.payments?.some(o=>o.owner!==owner&&o.state==='pending'))return false
   return !db.projects.some(p=>!p.grandfathered&&p.owner!==owner&&db.jobs.some(j=>j.slug===p.slug&&!['STOPPED','FAILED'].includes(j.status)))
 }
+function accountPlan(db,owner,now=Date.now()){
+  const until=db.subscriptions?.[owner]
+  return until>now
+    ? {plan:'monthly',paidUntil:until,activeLimit:3}
+    : {plan:'free',paidUntil:null,activeLimit:1}
+}
 function assertSlot(db,p){
   check(!status(db,p).expired&&!p.removing,'Plan expired. Purchase a month to deploy.')
   if(!p.grandfathered)check(!Object.entries(db.subscriptions||{}).some(([who,until])=>who!==p.owner&&until>Date.now()),'No capacity available. Try again later.')
   const slugs=new Set(db.projects.filter(v=>!v.grandfathered&&v.owner===p.owner&&v.id!==p.id).map(v=>v.slug))
   const count=new Set(db.jobs.filter(j=>slugs.has(j.slug)&&!['STOPPED','FAILED'].includes(j.status)).map(j=>j.slug)).size
-  const limit=db.subscriptions?.[p.owner]>Date.now()?3:1
+  const limit=accountPlan(db,p.owner).activeLimit
   check(count<limit,'Your plan allows '+limit+' active app(s). Stop an app first.')
 }
 function checkout(db,p,utr,amount,now=Date.now()){
@@ -137,4 +143,4 @@ function attach(app,db,cloud,dir,save){
   setInterval(sweep,30000).unref()
   setImmediate(sweep)
 }
-module.exports={attach,activate,status,assertSlot,expire,removeProject,checkout,review,month,prices}
+module.exports={attach,activate,status,assertSlot,expire,removeProject,checkout,review,month,prices,accountPlan}
