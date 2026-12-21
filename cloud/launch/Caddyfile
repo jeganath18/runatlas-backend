@@ -1,0 +1,52 @@
+{
+    admin off
+    on_demand_tls {
+        ask http://127.0.0.1:9080/_atlas/ask
+    }
+}
+
+jeganath.runatlas.tech {
+    encode gzip zstd
+    reverse_proxy 127.0.0.1:8081
+}
+
+runatlas.tech, app.runatlas.tech {
+    @console {
+        host runatlas.tech
+        path /login /auth/* /dashboard /deployments /repositories
+    }
+    redir @console https://app.runatlas.tech{uri} 302
+    redir /docs /docs/ 308
+    @consolePages path /login /auth/* /dashboard /deployments /repositories /pricing
+    header @consolePages X-Robots-Tag "noindex"
+    encode zstd gzip
+    header {
+        X-Content-Type-Options nosniff
+        Referrer-Policy no-referrer
+        X-Frame-Options DENY
+        Cache-Control "no-cache"
+    }
+    root * /etc/caddy/site
+    rewrite /docs/ /docs/index.html
+    try_files {path} /index.html
+    file_server
+}
+
+api.runatlas.tech {
+    request_body {
+        max_size 16KB
+    }
+    reverse_proxy 127.0.0.1:5001 {
+        header_up Host 127.0.0.1
+        header_up X-Real-IP {remote_host}
+    }
+}
+
+https:// {
+    tls {
+        on_demand
+    }
+    @internal path /_atlas/*
+    respond @internal 404
+    reverse_proxy 127.0.0.1:9080
+}
