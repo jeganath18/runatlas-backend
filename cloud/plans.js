@@ -108,8 +108,9 @@ function prices(){
   const amount=Number(process.env.ATLAS_PRICE_INR)
   return {amount:Number.isSafeInteger(amount)&&amount>0?amount:1399,amountUsd:15,contact:process.env.ATLAS_SALES_EMAIL}
 }
-function attachWebhook(app,db,save,production){
-  const payment=gateway({db,save,pricing:prices(),production,hasRoom:owner=>hasRoom(db,owner),grant:owner=>grant(db,owner)})
+function attachWebhook(app,db,save,production,users){
+  const payment=gateway({db,save,pricing:prices(),production,hasRoom:owner=>hasRoom(db,owner),grant:owner=>grant(db,owner),
+    canTest:owner=>users.some(id=>owner==='github:'+id)})
   app.post(webhookPath,payment.handleWebhook)
   return payment
 }
@@ -131,7 +132,7 @@ function attach(app,db,cloud,dir,save,payment){
   })
   app.get('/billing',(req,res)=>{
     const owner='github:'+req.session.account.id
-    const available=enabled&&!payment.enabled&&hasRoom(db,owner)
+    const available=enabled&&!payment.live&&hasRoom(db,owner)
     res.json({
     ...pricing,gateway:payment.status(owner),paidUntil:db.subscriptions?.['github:'+req.session.account.id]||null,enabled:available,upi:available?upi:null,payee:available?payee:null,
     admin:admin(req),orders:db.payments.filter(o=>admin(req)||o.key.startsWith('github:'+req.session.account.id+':')).slice(-100)
@@ -144,7 +145,7 @@ function attach(app,db,cloud,dir,save,payment){
   app.post('/billing/:id/submit',(req,res)=>{
     const p=db.projects.find(v=>v.id===req.params.id&&v.github.userId===req.session.account.id)
     if(!p)return res.sendStatus(404)
-    check(enabled&&!payment.enabled,'Manual UPI checkout is unavailable')
+    check(enabled&&!payment.live,'Manual UPI checkout is unavailable')
     const o=checkout(db,p,req.body?.utr,amount)
     save();res.status(202).json(o)
   })

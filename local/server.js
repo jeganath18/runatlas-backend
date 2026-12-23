@@ -66,7 +66,7 @@ function create({dir,root,oauth,cloud,edgePort=80,provider=new LocalComputeProvi
   },express.json({limit:'8kb',verify(req,_res,raw){
     if(req.url==='/billing/razorpay/webhook')req.rawPayment=raw
   }}))
-  const payment=hosted&&plans.attachWebhook(app,db,save,production)
+  const payment=hosted&&plans.attachWebhook(app,db,save,production,cloud.config.users)
   function issue(session,req,res){
     const token=secret()
     sessions.set(hash(token).toString('hex'),{...session,until:Date.now()+sessionMs})

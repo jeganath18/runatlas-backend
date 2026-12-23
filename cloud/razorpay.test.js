@@ -42,8 +42,30 @@ test('Razorpay checks price and identity, reserves checkout, and upgrades once a
 
 test('test keys cannot enable production checkout and international cards require opt-in',async()=>{
   const options={db:{},save(){},pricing:{amount:1399,amountUsd:15},hasRoom:()=>true,grant(){}}
-  assert.equal(gateway({...options,env,production:true}).enabled,false)
+  assert.equal(gateway({...options,env,production:true}).status('github:1').enabled,false)
   const domestic=gateway({...options,env:{...env,RAZORPAY_INTERNATIONAL:'false'}})
-  assert.equal(domestic.international,false)
+  assert.equal(domestic.status('github:1').international,false)
   await assert.rejects(domestic.checkout('github:1','USD'),/unavailable/)
+})
+
+test('production preview is admin-only and never grants paid access',async()=>{
+  let created
+  const db={}
+  const payment=gateway({db,production:true,canTest:owner=>owner==='github:1',save(){},pricing:{amount:1399,amountUsd:15},
+    env:{...env,RAZORPAY_TEST_MODE:'true',RAZORPAY_WEBHOOK_SECRET:''},hasRoom:()=>false,grant(){assert.fail('Test checkout granted access')},
+    fetcher:async(_url,options)=>{
+      if(options.method==='POST'){
+        const body=JSON.parse(options.body)
+        created={id:'plink_preview',reference_id:body.reference_id,amount:139900,currency:'INR',status:'created',short_url:'https://rzp.io/i/preview'}
+        return new Response(JSON.stringify(created))
+      }
+      return new Response(JSON.stringify({...created,status:'paid',amount_paid:139900}))
+    }})
+  assert.equal(payment.live,false)
+  assert.equal(payment.status('github:2').enabled,false)
+  await assert.rejects(payment.checkout('github:2','INR'),/unavailable/)
+  assert.equal(await payment.checkout('github:1','INR'),'https://rzp.io/i/preview')
+  await payment.sync()
+  assert.equal(payment.status('github:1').last.state,'approved')
+  assert.equal(db.gatewayOrders,undefined)
 })

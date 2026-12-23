@@ -12,13 +12,17 @@ function validSignature(raw,signature,secret){
     timingSafeEqual(Buffer.from(signature,'hex'),createHmac('sha256',secret).update(raw).digest())
 }
 
-function gateway({db,save,pricing,hasRoom,grant,production,env=process.env,fetcher=fetch}){
+function gateway({db,save,pricing,hasRoom,grant,production,canTest=()=>false,env=process.env,fetcher=fetch}){
   const {RAZORPAY_KEY_ID:key,RAZORPAY_KEY_SECRET:secret,RAZORPAY_WEBHOOK_SECRET:webhook}=env
-  const enabled=!!(key?.startsWith(production?'rzp_live_':'rzp_test_')&&secret&&webhook)
+  const testMode=production&&env.RAZORPAY_TEST_MODE==='true'&&!!key?.startsWith('rzp_test_')
+  const enabled=!!(key?.startsWith(production&&!testMode?'rzp_live_':'rzp_test_')&&secret&&(webhook||testMode))
   const international=enabled&&env.RAZORPAY_INTERNATIONAL==='true'
-  const orders=()=>db.gatewayOrders||[]
+  const ledger=testMode?'gatewaySandboxOrders':'gatewayOrders'
+  const orders=()=>db[ledger]||[]
   const open=()=>orders().find(pending)
-  const hasManualPayment=owner=>db.payments?.some(o=>o.owner===owner&&o.state==='pending')
+  const hasManualPayment=owner=>!testMode&&db.payments?.some(o=>o.owner===owner&&o.state==='pending')
+  const eligible=owner=>enabled&&(!testMode||canTest(owner))
+  const capacity=owner=>testMode||hasRoom(owner)
   const publicOrder=o=>({currency:o.currency,amount:o.amount,state:o.state})
   async function request(resource,body){
     const result=await fetcher('https://api.razorpay.com/v1/payment_links'+resource,{
@@ -41,7 +45,7 @@ function gateway({db,save,pricing,hasRoom,grant,production,env=process.env,fetch
     }
     if(link.status==='paid'){
       check(link.amount_paid===order.amount,'Payment total does not match checkout')
-      grant(order.owner)
+      if(!testMode)grant(order.owner)
       order.state='approved'
     } else if(terminal.has(link.status)){
       check(!link.amount_paid,'Payment total needs review')
@@ -62,15 +66,15 @@ function gateway({db,save,pricing,hasRoom,grant,production,env=process.env,fetch
     }finally{updating=false}
   }
   async function checkout(owner,currency){
-    check(enabled&&(currency==='INR'||currency==='USD'&&international),'This payment method is unavailable')
+    check(eligible(owner)&&(currency==='INR'||currency==='USD'&&international),'This payment method is unavailable')
     const existing=open()
     if(existing?.owner===owner&&existing.currency===currency&&existing.url&&existing.expiresAt>Date.now())return existing.url
-    check(!existing&&hasRoom(owner)&&!hasManualPayment(owner),'No checkout capacity available. Try again later.')
+    check(!existing&&capacity(owner)&&!hasManualPayment(owner),'No checkout capacity available. Try again later.')
     check(orders().filter(o=>o.owner===owner&&o.createdAt>Date.now()-3600000).length<5,'Checkout limit reached. Try again later.')
     const order={id:randomUUID(),owner,currency,amount:100*(currency==='INR'?pricing.amount:pricing.amountUsd),
       state:'pending',createdAt:Date.now(),expiresAt:Date.now()+lifetime}
-    db.gatewayOrders??=[]
-    db.gatewayOrders.push(order)
+    db[ledger]??=[]
+    db[ledger].push(order)
     save()
     try{
       const link=await request('',{
@@ -87,7 +91,7 @@ function gateway({db,save,pricing,hasRoom,grant,production,env=process.env,fetch
     }
   }
   function handleWebhook(req,res){
-    if(!enabled)return res.sendStatus(404)
+    if(!enabled||!webhook)return res.sendStatus(404)
     if(!validSignature(req.rawPayment,req.get('X-Razorpay-Signature'),webhook))return res.sendStatus(401)
     const {event,payload}=req.body||{}
     const status={'payment_link.paid':'paid','payment_link.expired':'expired','payment_link.cancelled':'cancelled'}[event]
@@ -99,8 +103,9 @@ function gateway({db,save,pricing,hasRoom,grant,production,env=process.env,fetch
     try{accept(order,link);return res.sendStatus(204)}
     catch{return res.sendStatus(503)}
   }
-  return {enabled,international,checkout,handleWebhook,sync,status:owner=>({
-    enabled,international,available:enabled&&(open()?open().owner===owner:hasRoom(owner)&&!hasManualPayment(owner)),
+  return {checkout,handleWebhook,sync,live:enabled&&!testMode,status:owner=>({
+    enabled:eligible(owner),international:eligible(owner)&&international,test:eligible(owner)&&testMode,
+    available:eligible(owner)&&(open()?open().owner===owner:capacity(owner)&&!hasManualPayment(owner)),
     last:orders().filter(o=>o.owner===owner).slice(-1).map(publicOrder)[0]||null
   })}
 }

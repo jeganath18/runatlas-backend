@@ -42,7 +42,7 @@ def bundle():
                 if env.get(k):
                     if not re.fullmatch(r'[a-zA-Z0-9 _.@+-]+',env[k]):raise ValueError(k)
                     values[k]=env[k]
-            for k in ('RAZORPAY_KEY_ID','RAZORPAY_KEY_SECRET','RAZORPAY_WEBHOOK_SECRET','RAZORPAY_INTERNATIONAL'):
+            for k in ('RAZORPAY_KEY_ID','RAZORPAY_KEY_SECRET','RAZORPAY_WEBHOOK_SECRET','RAZORPAY_INTERNATIONAL','RAZORPAY_TEST_MODE'):
                 if env.get(k):
                     if not re.fullmatch(r'[a-zA-Z0-9_-]+',env[k]):raise ValueError(k)
                     values[k]=env[k]

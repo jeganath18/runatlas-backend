@@ -5,11 +5,15 @@ RunAtlas creates one-time hosted Razorpay Payment Links. Indian checkout uses IN
 ## Configure production
 
 1. Complete Razorpay merchant activation and confirm UPI is available. Enable international card payments if you need USD checkout.
-2. Generate Live Mode API keys. In `/opt/atlas/cedar/cloud/.env` set `RAZORPAY_KEY_ID` and `RAZORPAY_KEY_SECRET`. Keep the file mode at 600. Set `RAZORPAY_INTERNATIONAL=true` after Razorpay confirms international payments. Production rejects test keys.
+2. Generate Live Mode API keys. In `/opt/atlas/cedar/cloud/.env` set `RAZORPAY_KEY_ID` and `RAZORPAY_KEY_SECRET`. Keep the file mode at 600. Set `RAZORPAY_INTERNATIONAL=true` after Razorpay confirms international payments. Set `RAZORPAY_TEST_MODE=false` for live checkout.
 3. Add a Razorpay webhook at `https://api.runatlas.tech/billing/razorpay/webhook`. Set `RAZORPAY_WEBHOOK_SECRET` in the private environment file to the same webhook secret. Subscribe to `payment_link.paid`, `payment_link.expired`, and `payment_link.cancelled`.
 4. Restart `atlas-control` when no deployment or build is in progress. Open Pricing and verify which payment methods appear. Use a separate staging database and test keys for sandbox payments.
 
 The controller holds monthly capacity for one pending checkout until Razorpay reports the outcome. It verifies signed webhooks and reconciles missed events using the provider API. A browser redirect alone never activates a plan. Keep Razorpay connected while checkouts are outstanding. Review refunds and disputes in the Razorpay Dashboard and update the customer's access as needed. Legacy manual UPI remains available until hosted checkout is configured. Existing manual submissions remain visible for admin review.
+
+## Preview checkout on the live site
+
+Use test API keys with `RAZORPAY_TEST_MODE=true` to show a simulated checkout to configured RunAtlas administrators. The preview uses separate payment records, skips capacity holds, and cannot change subscriptions. Confirmation is fetched from Razorpay Test Mode every 30 seconds. A Test Mode webhook secret is optional for preview and enables faster confirmation through the same webhook endpoint. Use Razorpay's test payment details in the hosted checkout.
 
 - [Razorpay Payment Links API](https://razorpay.com/docs/api/payments/payment-links/)
 - [Razorpay international card payments](https://razorpay.com/accept-international-payments/cards/)
