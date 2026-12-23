@@ -126,9 +126,10 @@ function prices(){
   return {amount:Number.isSafeInteger(amount)&&amount>0?amount:1399,amountUsd:15,contact:process.env.ATLAS_SALES_EMAIL}
 }
 function attachWebhook(app,db,save,production,users){
+  const adminOwner=owner=>users.some(id=>owner==='github:'+id)
   const payment=gateway({db,save,pricing:prices(),production,hasRoom:owner=>hasRoom(db,owner),grant:owner=>grant(db,owner),
-    canTest:owner=>users.some(id=>owner==='github:'+id)})
-  previewAccess.set(db,payment.testEligible)
+    canTest:adminOwner})
+  previewAccess.set(db,owner=>payment.testEligible(owner)||payment.live&&adminOwner(owner))
   app.post(webhookPath,payment.handleWebhook)
   return payment
 }

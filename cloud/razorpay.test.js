@@ -105,4 +105,10 @@ test('a previously confirmed sandbox order enables Monthly test access without a
   attachWebhook(app,db,()=>{},true,[1])
   assert.equal(accountPlan(db,owner,now).plan,'free')
   assert.equal(status(db,db.projects[0],now).expired,true)
+  process.env.RAZORPAY_KEY_ID='rzp_live_fixture'
+  attachWebhook(app,db,()=>{},true,[1])
+  assert.equal(accountPlan(db,owner,now).testUntil,account.testUntil)
+  assert.equal(status(db,db.projects[0],now).expired,false)
+  assert.equal(accountPlan(db,'github:2',now).plan,'free')
+  assert.equal(accountPlan(db,owner,account.testUntil).plan,'free')
 })
