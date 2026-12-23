@@ -69,3 +69,40 @@ test('production preview is admin-only and never grants paid access',async()=>{
   assert.equal(payment.status('github:1').last.state,'approved')
   assert.equal(db.gatewayOrders,undefined)
 })
+
+test('a previously confirmed sandbox order enables Monthly test access without a paid subscription',t=>{
+  const {attachWebhook,accountPlan,assertSlot,activate,status}=require('./plans')
+  const before={...process.env}
+  t.after(()=>{process.env=before})
+  Object.assign(process.env,env,{RAZORPAY_TEST_MODE:'true'})
+  const owner='github:1'
+  const app={post(){}}
+  const now=Date.now()
+  const db={projects:[],jobs:[],gatewaySandboxOrders:[
+    {owner,state:'approved',createdAt:now-30000},
+    {owner,state:'pending',createdAt:now-1000},
+    {owner:'github:2',state:'approved',createdAt:now-30000}
+  ]}
+  attachWebhook(app,db,()=>{},true,[1])
+  const account=accountPlan(db,owner,now)
+  assert.equal(account.plan,'monthly')
+  assert.equal(account.activeLimit,3)
+  assert.ok(account.testUntil>now)
+  assert.equal(account.paidUntil,null)
+  assert.equal(db.subscriptions,undefined)
+  assert.equal(accountPlan(db,'github:2',now).plan,'free')
+  assert.equal(accountPlan(db,owner,account.testUntil).plan,'free')
+  for(let i=1;i<=3;i++){
+    const project={id:'p'+i,slug:'p'+i,owner,github:{repositoryId:i}}
+    db.projects.push(project)
+    assert.doesNotThrow(()=>assertSlot(db,project))
+    activate(db,project,now)
+    assert.equal(status(db,project,now).plan,'monthly test')
+    db.jobs.push({slug:project.slug,status:'RUNNING'})
+  }
+  assert.throws(()=>assertSlot(db,{id:'p4',slug:'p4',owner,github:{repositoryId:4}}),/3 active/)
+  process.env.RAZORPAY_TEST_MODE='false'
+  attachWebhook(app,db,()=>{},true,[1])
+  assert.equal(accountPlan(db,owner,now).plan,'free')
+  assert.equal(status(db,db.projects[0],now).expired,true)
+})

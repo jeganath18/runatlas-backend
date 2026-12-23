@@ -6,6 +6,7 @@ const path=require('node:path')
 const {gateway,checkoutPath,webhookPath}=require('./razorpay')
 const DAY=86400000
 const key=p=>p.owner+':'+p.github.repositoryId
+const previewAccess=new WeakMap()
 function month(start){
   const d=new Date(start),day=d.getUTCDate()
   d.setUTCDate(1)
@@ -20,6 +21,9 @@ function status(db,p,now=Date.now()){
   const paid=db.subscriptions?.[p.owner]
   if(paid>now&&!p.grandfathered)return {plan:'monthly',expiresAt:paid,expired:false}
   if(p.grandfathered)return {plan:'existing',expiresAt:null}
+  const preview=testUntil(db,p.owner,now)
+  if(preview)return {plan:'monthly test',expiresAt:preview,expired:false}
+  if(term?.onPreview)return {plan:'free',expiresAt:now,expired:true}
   const until=Math.max(paid&&term?.onPlan?paid:0,term?.until||0)
   return {plan:'free',expiresAt:until||null,expired:!!until&&until<=now}
 }
@@ -27,7 +31,10 @@ function activate(db,p,now=Date.now()){
   db.terms??={}
   if(!p.grandfathered){
     if(db.subscriptions?.[p.owner]>now)db.terms[key(p)]={until:db.subscriptions[p.owner],onPlan:true}
-    else db.terms[key(p)]??={until:now+7*DAY}
+    else {
+      const preview=testUntil(db,p.owner,now)
+      db.terms[key(p)]??=preview?{until:preview,onPreview:true}:{until:now+7*DAY}
+    }
   }
   check(!status(db,p,now).expired,'Plan expired. Purchase a month to deploy.')
 }
@@ -37,10 +44,18 @@ function hasRoom(db,owner,now=Date.now()){
   if(db.payments?.some(o=>o.owner!==owner&&o.state==='pending'))return false
   return !db.projects.some(p=>!p.grandfathered&&p.owner!==owner&&db.jobs.some(j=>j.slug===p.slug&&!['STOPPED','FAILED'].includes(j.status)))
 }
+function testUntil(db,owner,now){
+  if(!previewAccess.get(db)?.(owner))return null
+  const approved=db.gatewaySandboxOrders?.findLast(o=>o.owner===owner&&o.state==='approved')
+  const confirmed=approved?.confirmedAt??approved?.createdAt
+  const until=confirmed&&month(confirmed)
+  return until>now?until:null
+}
 function accountPlan(db,owner,now=Date.now()){
   const until=db.subscriptions?.[owner]
-  return until>now
-    ? {plan:'monthly',paidUntil:until,activeLimit:3}
+  if(until>now)return {plan:'monthly',paidUntil:until,activeLimit:3}
+  const preview=testUntil(db,owner,now)
+  return preview?{plan:'monthly',paidUntil:null,testUntil:preview,activeLimit:3}
     : {plan:'free',paidUntil:null,activeLimit:1}
 }
 function assertSlot(db,p){
@@ -111,6 +126,7 @@ function prices(){
 function attachWebhook(app,db,save,production,users){
   const payment=gateway({db,save,pricing:prices(),production,hasRoom:owner=>hasRoom(db,owner),grant:owner=>grant(db,owner),
     canTest:owner=>users.some(id=>owner==='github:'+id)})
+  previewAccess.set(db,payment.testEligible)
   app.post(webhookPath,payment.handleWebhook)
   return payment
 }
@@ -134,7 +150,7 @@ function attach(app,db,cloud,dir,save,payment){
     const owner='github:'+req.session.account.id
     const available=enabled&&!payment.live&&hasRoom(db,owner)
     res.json({
-    ...pricing,gateway:payment.status(owner),paidUntil:db.subscriptions?.['github:'+req.session.account.id]||null,enabled:available,upi:available?upi:null,payee:available?payee:null,
+    ...pricing,...accountPlan(db,owner),gateway:payment.status(owner),enabled:available,upi:available?upi:null,payee:available?payee:null,
     admin:admin(req),orders:db.payments.filter(o=>admin(req)||o.key.startsWith('github:'+req.session.account.id+':')).slice(-100)
   })})
   app.post('/billing/:id/review',(req,res)=>{

@@ -13,7 +13,7 @@ The controller holds monthly capacity for one pending checkout until Razorpay re
 
 ## Preview checkout on the live site
 
-Use test API keys with `RAZORPAY_TEST_MODE=true` to show a simulated checkout to configured RunAtlas administrators. The preview uses separate payment records, skips capacity holds, and cannot change subscriptions. Confirmation is fetched from Razorpay Test Mode every 30 seconds. A Test Mode webhook secret is optional for preview and enables faster confirmation through the same webhook endpoint. Use Razorpay's test payment details in the hosted checkout.
+Use test API keys with `RAZORPAY_TEST_MODE=true` to show a simulated checkout to configured RunAtlas administrators. A confirmed test payment unlocks up to three active apps for one calendar month for the administrator who checked out. Test access ends when Test Mode is disabled. Test payments use separate records and do not create paid subscriptions. Confirmation is fetched from Razorpay Test Mode every 30 seconds. A Test Mode webhook secret is optional for preview and enables faster confirmation through the same webhook endpoint. Use Razorpay's test payment details in the hosted checkout.
 
 - [Razorpay Payment Links API](https://razorpay.com/docs/api/payments/payment-links/)
 - [Razorpay international card payments](https://razorpay.com/accept-international-payments/cards/)

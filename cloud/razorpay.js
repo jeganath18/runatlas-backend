@@ -47,6 +47,7 @@ function gateway({db,save,pricing,hasRoom,grant,production,canTest=()=>false,env
       check(link.amount_paid===order.amount,'Payment total does not match checkout')
       if(!testMode)grant(order.owner)
       order.state='approved'
+      order.confirmedAt=Date.now()
     } else if(terminal.has(link.status)){
       check(!link.amount_paid,'Payment total needs review')
       order.state=link.status
@@ -103,7 +104,7 @@ function gateway({db,save,pricing,hasRoom,grant,production,canTest=()=>false,env
     try{accept(order,link);return res.sendStatus(204)}
     catch{return res.sendStatus(503)}
   }
-  return {checkout,handleWebhook,sync,live:enabled&&!testMode,status:owner=>({
+  return {checkout,handleWebhook,sync,live:enabled&&!testMode,testEligible:owner=>testMode&&eligible(owner),status:owner=>({
     enabled:eligible(owner),international:eligible(owner)&&international,test:eligible(owner)&&testMode,
     available:eligible(owner)&&(open()?open().owner===owner:capacity(owner)&&!hasManualPayment(owner)),
     last:orders().filter(o=>o.owner===owner).slice(-1).map(publicOrder)[0]||null
