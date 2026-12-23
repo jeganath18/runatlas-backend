@@ -19,22 +19,26 @@ async function resolveImage(job,source,allow,change,request=fetch,packageAuth){
   change('PLAN_READY')
   const path=registry.slice(8)
   const get=(url,headers)=>request(url,{headers,redirect:'error',signal:AbortSignal.timeout(20000)})
-  const auth=await get('https://ghcr.io/token?service=ghcr.io&scope=repository:'+path+':pull',packageAuth?{Authorization:'Basic '+packageAuth}:{})
-  check(auth.ok,packageAuth
-    ? 'GHCR denied the package token. Check read:packages access and package ownership.'
-    : 'GHCR image unavailable. Merge the build PR and check GitHub Actions. For private packages, also supply a read:packages token.')
-  const {token}=await auth.json()
+  let token=packageAuth?.registryToken
+  if(!token){
+    const auth=await get('https://ghcr.io/token?service=ghcr.io&scope=repository:'+path+':pull',packageAuth?{Authorization:'Basic '+packageAuth}:{})
+    check(auth.ok,packageAuth
+      ? 'GHCR denied the package token. Check read:packages access and package ownership.'
+      : 'GHCR image unavailable. Use Deploy to build and pull through GitHub Actions.')
+    token=(await auth.json()).token
+  }
   check(token,'Missing registry authorization')
   const fixed=dockerfile.match(/^\s*FROM\s+--platform=linux\/(arm64|amd64)\b/im)?.[1]
-  const target=job.options.architecture||fixed
+  const target=job.options.architecture||fixed||job.buildImage?.arch
   change('RESOLVING_IMAGE')
   for(const arch of target?[target]:['arm64','amd64']){
-    const url='https://ghcr.io/v2/'+path+'/manifests/'+job.commitSha+'-'+arch
+    const url='https://ghcr.io/v2/'+path+'/manifests/'+job.commitSha+'-'+arch+(job.buildImage?'-'+job.id:'')
     const r=await get(url,{Authorization:'Bearer '+token,Accept:'application/vnd.oci.image.manifest.v1+json, application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.v2+json, application/vnd.docker.distribution.manifest.list.v2+json'})
     if(r.status===404)continue
     check(r.ok,'GHCR denied the image request. Check package visibility.')
     const digest=r.headers.get('docker-content-digest')
     check(/^sha256:[a-f0-9]{64}$/.test(digest),'Missing GHCR image digest')
+    check(!job.buildImage||job.buildImage.digest===digest,'The published digest does not match the GitHub Actions build')
     if(allow==='ghcr.io/runatlas/managed'){
       let manifest=await r.json()
       if(manifest.manifests){

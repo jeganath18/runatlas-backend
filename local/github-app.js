@@ -19,13 +19,13 @@ function jwt(env){
   const data=encode({alg:'RS256',typ:'JWT'})+'.'+encode({iat:now-60,exp:now+480,iss:env.GITHUB_APP_ID})
   return data+'.'+sign('RSA-SHA256',Buffer.from(data),fs.readFileSync(file)).toString('base64url')
 }
-async function api(route,token,body){
+async function api(route,token,body,method=body?'POST':'GET'){
   const res=await fetch('https://api.github.com/'+route,{
-    method:body?'POST':'GET',redirect:'error',signal:AbortSignal.timeout(20000),
+    method,redirect:'error',signal:AbortSignal.timeout(20000),
     headers:{Authorization:'Bearer '+token,Accept:'application/vnd.github+json','Content-Type':'application/json'},
     body:body?JSON.stringify(body):undefined})
   check(res.ok,'GitHub App request failed ('+res.status+'). Check the installation and selected repository.')
-  return res.json()
+  return res.status===204?undefined:res.json()
 }
 async function inspect(repo,env=settings(),request=api,auth=jwt){
   check(isRepo(repo),'Use owner/repository')

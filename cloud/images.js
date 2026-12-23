@@ -8,10 +8,12 @@ const digest=/^ghcr\.io\/[a-z0-9-]+\/atlas-[a-z0-9_.-]+@sha256:[a-f0-9]{64}$/
 async function pull(spec,auth,run=docker){
   const platform='linux/'+(spec.emulate?'amd64':spec.arch)
   if(!auth)return run('pull','--platform',platform,spec.image)
-  check(digest.test(spec.image)&&/^[a-zA-Z0-9+/=]+$/.test(auth),'Invalid package authorization')
+  const entry=typeof auth==='string'&&/^[a-zA-Z0-9+/=]+$/.test(auth)?{auth}:
+    /^[A-Za-z0-9._~+\/=\-]{16,4096}$/.test(auth?.registryToken||'')?{registrytoken:auth.registryToken}:null
+  check(digest.test(spec.image)&&entry,'Invalid package authorization')
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'atlas-ghcr-'))
   try{
-    fs.writeFileSync(path.join(dir,'config.json'),JSON.stringify({auths:{'ghcr.io':{auth}}}),{mode:0o600})
+    fs.writeFileSync(path.join(dir,'config.json'),JSON.stringify({auths:{'ghcr.io':entry}}),{mode:0o600})
     await run('--config',dir,'pull','--platform',platform,spec.image)
   }finally{fs.rmSync(dir,{recursive:true,force:true})}
 }

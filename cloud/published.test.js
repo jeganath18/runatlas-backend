@@ -35,3 +35,30 @@ test('agent accepts only its own private runsc bridge address',()=>{
   networks['atlas-example'].IPAddress='169.254.169.254'
   assert.throws(()=>bridgeAddress(c,job))
 })
+
+test('one-click deploy accepts only the verified digest for its unique tag',async t=>{
+  const fs=require('node:fs')
+  const dir=fs.mkdtempSync(require('node:path').join(require('node:os').tmpdir(),'atlas-handoff-'))
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}))
+  fs.writeFileSync(dir+'/Dockerfile','FROM scratch\nEXPOSE 8080')
+  const job={id:'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',repository:'alice/demo',commitSha:'a'.repeat(40),
+    options:{healthPath:'/'},buildImage:{arch:'arm64',digest}}
+  const auth={registryToken:'fixture-unsigned-grant'}
+  const get=async(url,options)=>{
+    assert.equal(url,'https://ghcr.io/v2/alice/atlas-demo/manifests/'+job.commitSha+'-arm64-'+job.id)
+    assert.equal(options.headers.Authorization,'Bearer '+auth.registryToken)
+    return new Response(null,{headers:{'docker-content-digest':digest}})
+  }
+  const spec=await resolveImage(job,dir,allow,()=>{},get,auth)
+  assert.equal(spec.privateImage,true)
+  assert.equal(spec.image,'ghcr.io/alice/atlas-demo@'+digest)
+  job.buildImage.digest='sha256:'+'c'.repeat(64)
+  await assert.rejects(resolveImage(job,dir,allow,()=>{},get,auth),/published digest/)
+  let config
+  await require('./images').pull(spec,auth,async(...args)=>{
+    assert.ok(!args.includes(auth.registryToken))
+    config=args[1]
+    assert.deepEqual(JSON.parse(fs.readFileSync(config+'/config.json')).auths['ghcr.io'],{registrytoken:auth.registryToken})
+  })
+  assert.equal(fs.existsSync(config),false)
+})

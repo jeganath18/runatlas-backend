@@ -1,6 +1,6 @@
 # Framework deployment examples
 
-These upstream projects are useful for checking the generated container recipes. For the hosted console, follow the [step-by-step RunAtlas examples](https://runatlas.tech/docs/#examples). Import a copy you own with the application files at its root. Merge the generated build PR and RunAtlas will deploy after GitHub Actions publishes the image.
+These upstream projects are useful for checking the generated container recipes. For the hosted console, follow the [step-by-step RunAtlas examples](https://runatlas.tech/docs/#examples). Import a copy you own with the application files at its root, then click Deploy. GitHub Actions builds on an isolated temporary branch and publishes to your GHCR package. RunAtlas verifies the workflow identity and image digest before pulling the container.
 
 The examples below returned HTTP 200 in disposable ARM64 containers under the hosted plan's CPU and memory limits. The ASP.NET Core and Laravel examples also ran under gVisor on the Mumbai EC2 host. Example preparation is listed for layouts that require small changes or generated lockfiles.
 

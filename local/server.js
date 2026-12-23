@@ -83,6 +83,8 @@ function create({dir,root,oauth,cloud,edgePort=80,provider=new LocalComputeProvi
   app.get('/plans',(_req,res)=>res.json(plans.prices()))
   app.get('/healthz',(_req,res)=>res.json({ok:true}))
   require('./oauth').attach(app,issue,oauth)
+  const clicks=hosted&&require('./one-click').create()
+  if(clicks)app.post(require('./one-click').endpoint,clicks.handoff)
   app.post('/login',(req,res)=>{
     if(cloud)return res.sendStatus(404)
     if(!timingSafeEqual(hash(req.body?.password),passwordHash))return res.sendStatus(401)
@@ -138,6 +140,7 @@ function create({dir,root,oauth,cloud,edgePort=80,provider=new LocalComputeProvi
     queue=queue.then(async()=>{
       const p=project(j.slug)
       const work=path.join(dir,j.id)
+      let build
       try{
         if(p.github){
           const session=sessions.get(key)
@@ -156,6 +159,11 @@ function create({dir,root,oauth,cloud,edgePort=80,provider=new LocalComputeProvi
             if(/^[a-f0-9-]{36}$/.test(prev))fs.rmSync(path.join(dir,'imports',prev),{recursive:true,force:true})
           }
           j.commitSha=p.github.sha
+          if(j.oneClick){
+            build=await clicks.start(j,p,repo,session,path.join(dir,'imports',p.source),s=>change(j,s))
+            j.buildImage={arch:build.arch,digest:build.digest}
+            cloud.packageAuth.set(j.id,{registryToken:build.registryToken})
+          }
         }
         const sourceRoot=p.github?path.join(dir,'imports'):root
         const source=path.join(sourceRoot,p.source)
@@ -176,7 +184,11 @@ function create({dir,root,oauth,cloud,edgePort=80,provider=new LocalComputeProvi
         j.retryable=true
         try{await provider.remove(j.id)}catch{j.cleanupRequired=true}
         change(j,'FAILED')
-      }finally{cloud?.packageAuth?.delete(j.id);fs.rmSync(path.join(work,'context'),{recursive:true,force:true})}
+      }finally{
+        cloud?.packageAuth?.delete(j.id)
+        if(build)await build.finish()
+        fs.rmSync(path.join(work,'context'),{recursive:true,force:true})
+      }
     }).catch(()=>console.error('Local deployment storage error'))
   }
   for(const p of db.projects)delete p.stopping
@@ -195,16 +207,17 @@ function create({dir,root,oauth,cloud,edgePort=80,provider=new LocalComputeProvi
     check(!packageToken||(hosted&&typeof packageToken==='string'&&/^ghp_[a-zA-Z0-9]{30,100}$/.test(packageToken)),'Use a classic read:packages token')
     return {options:{healthPath,port,architecture},packageToken}
   }
-  function startDeployment(p,key,session,options,packageToken,expectedCommit,watch){
+  function startDeployment(p,key,session,options,packageToken,expectedCommit,watch,oneClick=false){
     const {slug}=p
     check(db.projects.includes(p)&&!db.jobs.some(j=>j.slug===slug&&pending(j)),'A deployment is already in progress')
     if(hosted){
+      if(oneClick)check(session.workflowAccess,'Reconnect GitHub to grant workflow access')
       check(!p.stopping,'Stop in progress')
       plans.assertSlot(db,p)
       check(db.jobs.filter(pending).length<5,'Deployment queue full')
       check(db.jobs.filter(j=>j.slug===slug&&Date.parse(j.createdAt)>Date.now()-3600000).length<12,'Hourly deployment limit reached')
     }
-    const j={id:randomUUID(),slug,createdAt:now(),options,expectedCommit,events:[]}
+    const j={id:randomUUID(),slug,createdAt:now(),options,expectedCommit,oneClick,events:[]}
     if(packageToken)cloud.packageAuth.set(j.id,Buffer.from(session.account.login+':'+packageToken).toString('base64'))
     if(watch)Object.assign(watch,{state:'queued',jobId:j.id})
     db.jobs.push(j);change(j,'QUEUED');enqueue(j,key)
@@ -223,6 +236,7 @@ function create({dir,root,oauth,cloud,edgePort=80,provider=new LocalComputeProvi
   app.get('/github/repos',async(req,res)=>res.json(await github.list(req.session,Number(req.query.page||1))))
   app.post('/github/import',async(req,res)=>{
     const {slug,repository,ref,prepareBuild}=req.body||{}
+    const buildNow=hosted&&prepareBuild==='one-click'
     const buildOptions=hosted&&prepareBuild===true?deploymentOptions(req.body):null
     check(validSlug(slug)&&(!cloud||slug!=='edge'),'Invalid or reserved slug')
     if(project(slug))return res.sendStatus(409)
@@ -242,7 +256,10 @@ function create({dir,root,oauth,cloud,edgePort=80,provider=new LocalComputeProvi
     const p={id:randomUUID(),owner:'github:'+req.session.account.id,slug,...imported,createdAt:now()}
     db.projects.push(p);save()
     let build
-    if(buildOptions){
+    if(buildNow){
+      try{startDeployment(p,req.key,req.session,deploymentOptions(req.body).options,undefined,undefined,undefined,true)}
+      catch(error){return res.status(201).json({...p,deployError:error.message})}
+    }else if(buildOptions){
       try{build=await autoBuild.prepare(p,req.session,req.key,buildOptions.options,buildOptions.packageToken)}
       catch(error){build={state:'failed',error:error.message}}
     }
@@ -308,7 +325,7 @@ function create({dir,root,oauth,cloud,edgePort=80,provider=new LocalComputeProvi
     const watch=hosted&&autoBuild.summary(req.project)
     check(!watch||!['preparing','waiting-merge','waiting-build'].includes(watch.state),'Cancel the pending automatic deploy before deploying manually')
     const {options,packageToken}=deploymentOptions(req.body||{})
-    res.status(202).json(startDeployment(req.project,req.key,req.session,options,packageToken))
+    res.status(202).json(startDeployment(req.project,req.key,req.session,options,packageToken,undefined,undefined,hosted&&req.body?.oneClick===true))
   })
   app.get('/projects/:slug/deployments',(req,res)=>{
     const active=activeDeployment(req.project)

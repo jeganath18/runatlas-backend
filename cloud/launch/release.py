@@ -59,10 +59,11 @@ def bundle():
         for role in ['control','agent']:
             name='atlas-'+role+'.service'
             add(here.parent/name,name)
-        add(root/'local/templates/atlas-build.yml','cedar/local/templates/atlas-build.yml')
+        for name in ('atlas-build.yml','atlas-one-click.yml'):
+            add(root/('local/templates/'+name),'cedar/local/templates/'+name)
         for folder in ['','cloud/']:
             for name in ['package.json','package-lock.json']:add(root/(folder+name),'cedar/'+folder+name)
-        for folder,names in [('local','server github github-app manifest workflow domains oauth plan provider worker sessions auto-build'),('cloud','start agent architecture build cli config control domains providers images plans published razorpay readiness scheduler standalone transport')]:
+        for folder,names in [('local','server github github-app manifest workflow domains oauth plan provider worker sessions auto-build one-click action-identity'),('cloud','start agent architecture build cli config control domains providers images plans published razorpay readiness scheduler standalone transport')]:
             for name in names.split():
                 path=folder+'/'+name+'.js'
                 add(root/path,'cedar/'+path)

@@ -129,6 +129,7 @@ class CloudRuntime {
     if(!this.config.standalone)return this.attempt(job,project,spec,change)
     if(spec.arch==='arm64'){
       if(await this.attempt(job,project,spec,change))return
+      check(!job.buildImage,'ARM64 container failed its health check. Review the app settings or build for AMD64.')
       check(!spec.fixedArm&&!job.options.architecture,'Explicit ARM64 deployment failed')
       const retry={...job,options:{...job.options,architecture:'amd64'}}
       spec=await this.buildImage(retry,source,dir,change)
