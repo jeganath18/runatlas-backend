@@ -68,6 +68,7 @@ class CloudRuntime {
         }
         const p=db.projects.find(p=>p.active===j.id)
         if(p)delete p.active
+        if(db.runtimeSnapshots)delete db.runtimeSnapshots[j.id]
         j.updatedAt=new Date().toISOString()
         j.events.push({status:j.status,at:j.updatedAt});changed=true
       }
@@ -91,6 +92,10 @@ class CloudRuntime {
         const commands=s.heartbeat(pool,instance,address,metrics,reports)
         for(const command of commands){
           if(command.spec?.privateImage&&this.packageAuth.has(command.id))command.auth=this.packageAuth.get(command.id)
+          if(command.action==='run'&&reports?.[command.spec.emulate?command.id+'-qemu':command.id]!=='healthy'){
+            const environment=this.runtimeEnv?.(command.id)
+            if(environment?.length)command.environment=environment
+          }
         }
         res.json(commands)
       }catch{res.sendStatus(403)}

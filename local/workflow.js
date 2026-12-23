@@ -4,6 +4,15 @@ const path=require('node:path')
 const github=require('./github')
 const {plan,check}=require('./plan')
 const {api}=require('./github-app')
+function assertCleanTree(tree){
+  check(!tree.truncated,'Project tree is too large')
+  const credentials=tree.tree.some(({path})=>{
+    const name=path.split('/').at(-1).toLowerCase()
+    return /^(?:credentials\.json|service-account[^/]*\.json)$/.test(name)||
+      /^\.env(?:\..+)?$/.test(name)&&!/^\.env(?:\.[^.]+)*\.(?:example|sample|template)$/.test(name)
+  })
+  if(credentials)throw Object.assign(Error('Remove tracked .env or credential files before building. Rotate the committed credentials and set replacements in Runtime environment variables.'),{reason:'TRACKED_CREDENTIALS'})
+}
 function generate(root){
   const {dockerfile,info}=plan(root,{},true)
   const ignore=path.join(root,'.dockerignore')
@@ -38,12 +47,12 @@ async function propose(session,p,dir){
     if(refreshed)fs.rmSync(source,{recursive:true,force:true})
   }
   const tree=await request('git/trees/'+parent.commit.tree.sha+'?recursive=1')
-  check(!tree.tree.some(({path})=>/(^|\/)(\.env|credentials\.json|service-account[^/]*\.json)$/.test(path)), 'Remove tracked .env or credential files before publishing a container. Rotate any credentials that were committed.')
-  check(!tree.truncated&&!tree.tree.some(t=>Object.hasOwn(files,t.path)),'RunAtlas files already exist. Check Actions in GitHub.')
+  assertCleanTree(tree)
+  check(!tree.tree.some(t=>Object.hasOwn(files,t.path)),'RunAtlas files already exist. Check Actions in GitHub.')
   const next=await request('git/trees',{base_tree:parent.commit.tree.sha,tree:Object.entries(files).map(([path,content])=>({path,type:'blob',mode:'100644',content}))})
   const commit=await request('git/commits',{message:'Build RunAtlas images with GitHub Actions',parents:[parent.sha],tree:next.sha})
   await request('git/refs',{ref:'refs/heads/'+head,sha:commit.sha})
   const pr=await request('pulls',{base:meta.default_branch,head,title:'Publish RunAtlas images to GitHub Container Registry',body:'Review the generated Dockerfile and excluded files before merging. Default branch pushes use GitHub Actions minutes and GHCR storage in this account. RunAtlas waits for the merge commit to publish before starting the requested deployment. A private GHCR image requires package-read credentials.'})
   return summary(pr)
 }
-module.exports={generate,propose}
+module.exports={generate,propose,assertCleanTree}

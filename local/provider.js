@@ -129,21 +129,32 @@ class LocalComputeProvider {
     job.node='docker-desktop'
     return this.start(job,info,dockerfile,change)
   }
-  async start(job,info,dockerfile,change,cloud=false){
+  async start(job,info,dockerfile,change,cloud=false,environment=[]){
     const name='atlas-'+job.id
     const platform='linux/'+info.architecture
     change('DEPLOYING')
     await docker('network','create',...(cloud?['--internal']:[]),'--label','atlas.local='+job.id,name)
     const qemu=cloud&&info.qemu
     const emulator='/usr/bin/qemu-x86_64-static'
-    await docker('run','-d','--network',name,'--name',name,'--label','atlas.local='+job.id,'--platform',platform,
-      ...runtimeArgs(info,dockerfile),...(cloud?['--runtime','runsc']:[]),'--user',info.start==='nginx'?'101:101':'10001:10001','--cpus',info.cpu===330?'0.33':'0.75','--memory',info.memory+'m',
-      ...(cloud&&info.cpu===330?['--read-only','--tmpfs','/tmp:rw,nosuid,nodev,noexec,size=64m,mode=1777']:[]),
-      '--memory-swap',info.memory+'m','--pids-limit','128','--restart','no','--cap-drop','ALL',
-      '--security-opt','no-new-privileges','--log-opt','max-size=2m','--log-opt','max-file=2',
-      ...(cloud?[]:['-p','127.0.0.1::'+info.port]),'-e','PORT='+info.port,'-e','SERVER_PORT='+info.port,
-      ...(qemu?['--mount','type=bind,src='+emulator+',dst=/atlas-qemu,readonly','--entrypoint','/atlas-qemu']:[]),
-      job.image,...(qemu||[]))
+    let envDir,envFile
+    try{
+      if(environment.length){
+        require('./runtime-env').validate(environment)
+        envDir=fs.mkdtempSync(path.join(require('node:os').tmpdir(),'atlas-runtime-'))
+        envFile=path.join(envDir,'env')
+        fs.writeFileSync(envFile,environment.map(({name,value})=>name+'='+value+'\n').join(''),{mode:0o600,flag:'wx'})
+      }
+      await docker('run','-d','--network',name,'--name',name,'--label','atlas.local='+job.id,'--platform',platform,
+        ...runtimeArgs(info,dockerfile),...(cloud?['--runtime','runsc']:[]),'--user',info.start==='nginx'?'101:101':'10001:10001','--cpus',info.cpu===330?'0.33':'0.75','--memory',info.memory+'m',
+        ...(cloud&&info.cpu===330?['--read-only','--tmpfs','/tmp:rw,nosuid,nodev,noexec,size=64m,mode=1777']:[]),
+        '--memory-swap',info.memory+'m','--pids-limit','128','--restart','no','--cap-drop','ALL',
+        '--security-opt','no-new-privileges','--log-opt','max-size=2m','--log-opt','max-file=2',
+        ...(cloud?[]:['-p','127.0.0.1::'+info.port]),...(envFile?['--env-file',envFile]:[]),'-e','PORT='+info.port,'-e','SERVER_PORT='+info.port,
+        ...(qemu?['--mount','type=bind,src='+emulator+',dst=/atlas-qemu,readonly','--entrypoint','/atlas-qemu']:[]),
+        job.image,...(qemu||[]))
+    }finally{
+      if(envDir)fs.rmSync(envDir,{recursive:true,force:true})
+    }
     if(cloud){
       // Docker internal networks have no published ports. Only the host agent uses this bridge.
       const c=JSON.parse(await docker('inspect','--type','container','--format','{{json .}}',name))

@@ -105,6 +105,8 @@ async function removeProject(db,cloud,dir,save,p){
     db.jobs=db.jobs.filter(j=>j.slug!==p.slug)
     db.projects=db.projects.filter(v=>v.id!==p.id)
     if(db.buildWatches)delete db.buildWatches[p.id]
+    if(db.runtimeVariables)delete db.runtimeVariables[p.id]
+    if(db.runtimeSnapshots)for(const j of jobs)delete db.runtimeSnapshots[j.id]
     save()
   }finally{removing.delete(p)}
 }

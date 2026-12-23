@@ -126,6 +126,12 @@ test('public sign in, private import, owner isolation and admin billing authoriz
   assert.equal((await call('/projects/example',second,{confirm:'example'},'DELETE')).status,404)
   assert.equal((await call('/projects/example/logs',second)).status,404)
   assert.equal((await call('/projects/example/logs',first)).status,404)
+  const variables='/projects/example/environment'
+  assert.equal((await call(variables,second,{name:'APP_SECRET',value:'fake-secret'})).status,404)
+  assert.equal((await call(variables,first,{name:'PORT',value:'25'})).status,400)
+  assert.deepEqual(await (await call(variables,first,{name:'APP_SECRET',value:'fake-secret'})).json(),{names:['APP_SECRET']})
+  assert.deepEqual(await (await call(variables,first)).json(),{names:['APP_SECRET']})
+  assert.ok(!JSON.stringify(db).includes('fake-secret'))
   const project=db.projects[0]
   project.active='active'
   db.jobs.push({id:'active',slug:'example',status:'RUNNING',url:'https://example.apps.runatlas.tech',plan:{framework:'Express',architecture:'arm64'}})
@@ -147,5 +153,6 @@ test('public sign in, private import, owner isolation and admin billing authoriz
   assert.equal((await call('/projects/example',first,{confirm:'wrong'},'DELETE')).status,400)
   assert.equal((await call('/projects/example',first,{confirm:'example'},'DELETE')).status,204)
   assert.equal(db.jobs.length+db.projects.length+db.domains.length,0)
+  assert.deepEqual(db.runtimeVariables,{})
   assert.equal(status(db,project).expiresAt,trial)
 })

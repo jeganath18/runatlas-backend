@@ -4,7 +4,7 @@ const path=require('node:path')
 const {setTimeout:wait}=require('node:timers/promises')
 const {check,plan}=require('./plan')
 const {api}=require('./github-app')
-const {generate}=require('./workflow')
+const {generate,assertCleanTree}=require('./workflow')
 const identity=require('./action-identity')
 
 const endpoint='/github/actions/handoff'
@@ -42,9 +42,7 @@ function create({request=api,verify=identity.verify,sleep=wait}={}){
     build.platforms=fallback?['arm64','amd64']:[startArch]
     const base=await requestRepo('git/commits/'+job.commitSha)
     const tree=await requestRepo('git/trees/'+base.tree.sha+'?recursive=1')
-    check(!tree.truncated,'Project tree is too large')
-    check(!tree.tree.some(({path})=>/(^|\/)(\.env|credentials\.json|service-account[^/]*\.json)$/.test(path)),
-      'Remove tracked .env or credential files before building')
+    assertCleanTree(tree)
     // Keep unrelated GitHub workflows off the ephemeral branch, including broad push triggers.
     const workflowFiles=tree.tree.filter(file=>/^\.github\/workflows\/[^/]+\.ya?ml$/i.test(file.path))
     const clean=workflowFiles.length?await requestRepo('git/trees',{base_tree:base.tree.sha,

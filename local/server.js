@@ -35,6 +35,8 @@ function create({dir,root,oauth,cloud,edgePort=80,provider=new LocalComputeProvi
   }
   const hosted=cloud?.config.publicLaunch
   const plans=require('../cloud/plans')
+  const runtimeEnv=hosted&&require('./runtime-env').store(db,Buffer.from(loginSecret,'utf8'))
+  if(runtimeEnv)cloud.runtimeEnv=runtimeEnv.forDeployment
   const app=express()
   const limits=new Map()
   const logReads=new Set()
@@ -131,6 +133,7 @@ function create({dir,root,oauth,cloud,edgePort=80,provider=new LocalComputeProvi
   const pending=j=>!['RUNNING','FAILED','STOPPED'].includes(j.status)
   const change=(j,status)=>{
     j.status=status
+    if(['STOPPED','FAILED'].includes(status)&&db.runtimeSnapshots)delete db.runtimeSnapshots[j.id]
     j.updatedAt=now()
     j.events.push({status,at:j.updatedAt})
     save()
@@ -179,7 +182,7 @@ function create({dir,root,oauth,cloud,edgePort=80,provider=new LocalComputeProvi
           catch{old.cleanupRequired=true;save()}
         }
       }catch(e){
-        j.failureStage=j.status
+        j.failureStage=e.reason||j.status
         j.error=e.code?'Cannot prepare local source or build workspace':e.message
         j.retryable=true
         try{await provider.remove(j.id)}catch{j.cleanupRequired=true}
@@ -220,6 +223,7 @@ function create({dir,root,oauth,cloud,edgePort=80,provider=new LocalComputeProvi
     const j={id:randomUUID(),slug,createdAt:now(),options,expectedCommit,oneClick,events:[]}
     if(packageToken)cloud.packageAuth.set(j.id,Buffer.from(session.account.login+':'+packageToken).toString('base64'))
     if(watch)Object.assign(watch,{state:'queued',jobId:j.id})
+    if(runtimeEnv)runtimeEnv.capture(j.id,p.id)
     db.jobs.push(j);change(j,'QUEUED');enqueue(j,key)
     return j
   }
@@ -295,6 +299,24 @@ function create({dir,root,oauth,cloud,edgePort=80,provider=new LocalComputeProvi
     if(!visible(req,req.project))return res.sendStatus(404)
     next()
   })
+  if(hosted){
+    const envPath='/projects/:slug/environment'
+    const names=id=>runtimeEnv.get(id).map(entry=>entry.name).sort()
+    app.get(envPath,(req,res)=>res.json({names:names(req.project.id)}))
+    app.post(envPath,(req,res)=>{
+      const id=req.project.id
+      const {name,value}=req.body||{}
+      check(!req.project.removing,'Project cleanup is in progress')
+      runtimeEnv.set(id,[...runtimeEnv.get(id).filter(item=>item.name!==name),{name,value}])
+      save();res.json({names:names(id)})
+    })
+    app.delete(envPath,(req,res)=>{
+      const id=req.project.id
+      check(!req.project.removing,'Project cleanup is in progress')
+      runtimeEnv.set(id,runtimeEnv.get(id).filter(item=>item.name!==req.body?.name))
+      save();res.json({names:names(id)})
+    })
+  }
   if(hosted)app.post('/projects/:slug/build-pr',async(req,res)=>{
     check(req.body?.confirm===req.project.github.repository,'Confirm the repository')
     const {options,packageToken}=deploymentOptions(req.body)

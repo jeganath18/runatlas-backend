@@ -55,7 +55,7 @@ function runtimeLogs(id){
 class Agent {
   constructor(registry){this.registry=registry;this.emulated=new Set();this.jobs=new Map();this.state=new Map();this.busy=new Set()}
   reports(){return Object.fromEntries(Array.from(this.state,([id,value])=>[this.emulated.has(id)?id+'-qemu':id,value]))}
-  async apply({id,action,spec,emulate,image:stopImage,auth}){
+  async apply({id,action,spec,emulate,image:stopImage,auth,environment}){
     if(!/^[a-f0-9-]{36}$/.test(id)||this.busy.has(id))return
     this.busy.add(id)
     const runtime=new LocalComputeProvider()
@@ -90,7 +90,7 @@ class Agent {
       const plan={architecture:platform,qemu:spec.emulate?emulation(image,spec.qemuArgs):null,memory:spec.ram,cpu:spec.cpu,port:spec.port,existing:spec.nginx,start:spec.staticSite?'nginx':null}
       const job={id,plan,image:image.Id,options:{healthPath:spec.healthPath}}
       await runtime.remove(id)
-      await runtime.start(job,plan,spec.nginx?'FROM nginx:alpine':'',()=>{},true)
+      await runtime.start(job,plan,spec.nginx?'FROM nginx:alpine':'',()=>{},true,environment)
       this.jobs.set(id,job);this.state.set(id,'healthy')
     }catch{
       this.jobs.delete(id)
