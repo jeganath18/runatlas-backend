@@ -63,7 +63,10 @@ function create({dir,root,oauth,cloud,edgePort=80,provider=new LocalComputeProvi
     }
     res.set({'Cache-Control':'no-store','Referrer-Policy':'no-referrer','X-Content-Type-Options':'nosniff'})
     next()
-  },express.json({limit:'8kb'}))
+  },express.json({limit:'8kb',verify(req,_res,raw){
+    if(req.url==='/billing/razorpay/webhook')req.rawPayment=raw
+  }}))
+  const payment=hosted&&plans.attachWebhook(app,db,save,production)
   function issue(session,req,res){
     const token=secret()
     sessions.set(hash(token).toString('hex'),{...session,until:Date.now()+sessionMs})
@@ -99,7 +102,7 @@ function create({dir,root,oauth,cloud,edgePort=80,provider=new LocalComputeProvi
     if(cloud&&!hosted&&!cloud.config.users.includes(req.session.account?.id))return res.sendStatus(403)
     next()
   })
-  if(hosted)plans.attach(app,db,cloud,dir,save)
+  if(hosted)plans.attach(app,db,cloud,dir,save,payment)
   app.get('/me',(req,res)=>{
     const {account,privateAccess,workflowAccess}=req.session
     const access=hosted?plans.accountPlan(db,'github:'+account?.id):{plan:'free',paidUntil:null,activeLimit:null}

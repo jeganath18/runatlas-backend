@@ -42,6 +42,10 @@ def bundle():
                 if env.get(k):
                     if not re.fullmatch(r'[a-zA-Z0-9 _.@+-]+',env[k]):raise ValueError(k)
                     values[k]=env[k]
+            for k in ('RAZORPAY_KEY_ID','RAZORPAY_KEY_SECRET','RAZORPAY_WEBHOOK_SECRET','RAZORPAY_INTERNATIONAL'):
+                if env.get(k):
+                    if not re.fullmatch(r'[a-zA-Z0-9_-]+',env[k]):raise ValueError(k)
+                    values[k]=env[k]
             values.update(ATLAS_CLOUD_ENABLED='true',ATLAS_ALLOW_SCALING='false',ATLAS_MANAGE_X86='false')
         else:
             values.update(ATLAS_NODE_IP=ip,ATLAS_CONTROL_URL='https://'+ip+':9443',ATLAS_DISK_PATH='/',ATLAS_HEALTH_MS='120000')
@@ -58,7 +62,7 @@ def bundle():
         add(root/'local/templates/atlas-build.yml','cedar/local/templates/atlas-build.yml')
         for folder in ['','cloud/']:
             for name in ['package.json','package-lock.json']:add(root/(folder+name),'cedar/'+folder+name)
-        for folder,names in [('local','server github github-app manifest workflow domains oauth plan provider worker sessions auto-build'),('cloud','start agent architecture build cli config control domains providers images plans published readiness scheduler standalone transport')]:
+        for folder,names in [('local','server github github-app manifest workflow domains oauth plan provider worker sessions auto-build'),('cloud','start agent architecture build cli config control domains providers images plans published razorpay readiness scheduler standalone transport')]:
             for name in names.split():
                 path=folder+'/'+name+'.js'
                 add(root/path,'cedar/'+path)

@@ -3,6 +3,7 @@ const {randomUUID}=require('node:crypto')
 const {check}=require('../local/plan')
 const fs=require('node:fs')
 const path=require('node:path')
+const {gateway,checkoutPath,webhookPath}=require('./razorpay')
 const DAY=86400000
 const key=p=>p.owner+':'+p.github.repositoryId
 function month(start){
@@ -32,6 +33,7 @@ function activate(db,p,now=Date.now()){
 }
 function hasRoom(db,owner,now=Date.now()){
   if(Object.entries(db.subscriptions||{}).some(([who,until])=>who!==owner&&until>now))return false
+  if(db.gatewayOrders?.some(o=>o.owner!==owner&&o.state==='pending'))return false
   if(db.payments?.some(o=>o.owner!==owner&&o.state==='pending'))return false
   return !db.projects.some(p=>!p.grandfathered&&p.owner!==owner&&db.jobs.some(j=>j.slug===p.slug&&!['STOPPED','FAILED'].includes(j.status)))
 }
@@ -44,6 +46,7 @@ function accountPlan(db,owner,now=Date.now()){
 function assertSlot(db,p){
   check(!status(db,p).expired&&!p.removing,'Plan expired. Purchase a month to deploy.')
   if(!p.grandfathered)check(!Object.entries(db.subscriptions||{}).some(([who,until])=>who!==p.owner&&until>Date.now()),'No capacity available. Try again later.')
+  if(!p.grandfathered)check(!db.gatewayOrders?.some(o=>o.owner!==p.owner&&o.state==='pending'),'Capacity is reserved for an active checkout. Try again later.')
   const slugs=new Set(db.projects.filter(v=>!v.grandfathered&&v.owner===p.owner&&v.id!==p.id).map(v=>v.slug))
   const count=new Set(db.jobs.filter(j=>slugs.has(j.slug)&&!['STOPPED','FAILED'].includes(j.status)).map(j=>j.slug)).size
   const limit=accountPlan(db,p.owner).activeLimit
@@ -58,17 +61,17 @@ function checkout(db,p,utr,amount,now=Date.now()){
   db.payments.push(order)
   return order
 }
+function grant(db,owner,now=Date.now()){
+  check(hasRoom(db,owner,now),'Insufficient capacity')
+  db.terms??={}
+  db.subscriptions??={}
+  db.subscriptions[owner]=month(Math.max(now,db.subscriptions[owner]||0))
+  for(const p of db.projects||[])if(p.owner===owner&&p.active&&!p.grandfathered)activate(db,p,now)
+}
 function review(db,id,decision,admin,now=Date.now()){
   const o=db.payments?.find(o=>o.id===id)
   check(o?.state==='pending'&&['approve','reject'].includes(decision),'Unknown or closed payment')
-  if(decision==='approve'){
-    check(hasRoom(db,o.owner,now),'Insufficient capacity. Resolve existing deployments before approval.')
-    db.terms??={}
-    db.subscriptions??={}
-    const start=Math.max(now,db.subscriptions[o.owner]||0)
-    db.subscriptions[o.owner]=month(start)
-    for(const p of db.projects||[])if(p.owner===o.owner&&p.active&&!p.grandfathered)activate(db,p,now)
-  }
+  if(decision==='approve')grant(db,o.owner,now)
   Object.assign(o,{state:decision==='approve'?'approved':'rejected',reviewed:now,admin})
 }
 const removing=new WeakSet()
@@ -105,7 +108,12 @@ function prices(){
   const amount=Number(process.env.ATLAS_PRICE_INR)
   return {amount:Number.isSafeInteger(amount)&&amount>0?amount:1399,amountUsd:15,contact:process.env.ATLAS_SALES_EMAIL}
 }
-function attach(app,db,cloud,dir,save){
+function attachWebhook(app,db,save,production){
+  const payment=gateway({db,save,pricing:prices(),production,hasRoom:owner=>hasRoom(db,owner),grant:owner=>grant(db,owner)})
+  app.post(webhookPath,payment.handleWebhook)
+  return payment
+}
+function attach(app,db,cloud,dir,save,payment){
   const cfg=cloud.config
   const admin=req=>cfg.users.includes(req.session.account.id)
   const pricing=prices(),{amount}=pricing
@@ -117,10 +125,15 @@ function attach(app,db,cloud,dir,save){
     for(const p of db.projects)if(p.active&&p.github.userId===87298700&&p.github.repositoryId===950671128)p.grandfathered=true
     save()
   }
+  app.post(checkoutPath,async(req,res)=>{
+    const url=await payment.checkout('github:'+req.session.account.id,req.body?.currency)
+    res.status(201).json({url})
+  })
   app.get('/billing',(req,res)=>{
-    const available=enabled&&hasRoom(db,'github:'+req.session.account.id)
+    const owner='github:'+req.session.account.id
+    const available=enabled&&!payment.enabled&&hasRoom(db,owner)
     res.json({
-    ...pricing,paidUntil:db.subscriptions?.['github:'+req.session.account.id]||null,enabled:available,upi:available?upi:null,payee:available?payee:null,
+    ...pricing,gateway:payment.status(owner),paidUntil:db.subscriptions?.['github:'+req.session.account.id]||null,enabled:available,upi:available?upi:null,payee:available?payee:null,
     admin:admin(req),orders:db.payments.filter(o=>admin(req)||o.key.startsWith('github:'+req.session.account.id+':')).slice(-100)
   })})
   app.post('/billing/:id/review',(req,res)=>{
@@ -131,7 +144,7 @@ function attach(app,db,cloud,dir,save){
   app.post('/billing/:id/submit',(req,res)=>{
     const p=db.projects.find(v=>v.id===req.params.id&&v.github.userId===req.session.account.id)
     if(!p)return res.sendStatus(404)
-    check(enabled,'UPI checkout is not configured')
+    check(enabled&&!payment.enabled,'Manual UPI checkout is unavailable')
     const o=checkout(db,p,req.body?.utr,amount)
     save();res.status(202).json(o)
   })
@@ -139,9 +152,12 @@ function attach(app,db,cloud,dir,save){
   const sweep=async()=>{
     if(busy)return
     busy=true
-    try{await expire(db,cloud,dir,save)}finally{busy=false}
+    try{
+      await expire(db,cloud,dir,save)
+      await payment.sync().catch(()=>console.error('Razorpay reconciliation failed'))
+    }finally{busy=false}
   }
   setInterval(sweep,30000).unref()
   setImmediate(sweep)
 }
-module.exports={attach,activate,status,assertSlot,expire,removeProject,checkout,review,month,prices,accountPlan}
+module.exports={attach,attachWebhook,activate,status,assertSlot,expire,removeProject,checkout,review,month,prices,accountPlan}
