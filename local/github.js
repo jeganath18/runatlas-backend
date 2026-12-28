@@ -16,6 +16,7 @@ async function api(endpoint,access,binary=false){
       check(target.origin==='https://codeload.github.com','Invalid archive host')
       r=await fetch(target,{signal,redirect:'error'})
     }
+    if(r.status===401)throw Object.assign(Error('GitHub authorization has expired. Reconnect GitHub in Repositories.'),{githubUnauthorized:true})
     if(!r.ok)throw Error()
     const chunks=[]
     let length=0
@@ -27,6 +28,7 @@ async function api(endpoint,access,binary=false){
     const bytes=Buffer.concat(chunks)
     return binary?bytes:JSON.parse(bytes.toString())
   }catch(e){
+    if(e.githubUnauthorized)throw e
     if(binary && e instanceof RangeError)throw Error('GitHub archive exceeds 96 MiB')
     if(signal.aborted)throw Error('GitHub download timed out')
     throw Error('GitHub request failed. Check sign-in, repository access, ref and archive size.')}

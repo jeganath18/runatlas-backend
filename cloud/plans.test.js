@@ -129,8 +129,8 @@ test('public sign in, private import, owner isolation and admin billing authoriz
   const variables='/projects/example/environment'
   assert.equal((await call(variables,second,{name:'APP_SECRET',value:'fake-secret'})).status,404)
   assert.equal((await call(variables,first,{name:'PORT',value:'25'})).status,400)
-  assert.deepEqual(await (await call(variables,first,{name:'APP_SECRET',value:'fake-secret'})).json(),{names:['APP_SECRET']})
-  assert.deepEqual(await (await call(variables,first)).json(),{names:['APP_SECRET']})
+  assert.deepEqual(await (await call(variables,first,{name:'APP_SECRET',value:'fake-secret'})).json(),{names:['APP_SECRET'],activeNames:[],declared:[],needsRedeploy:false})
+  assert.deepEqual(await (await call(variables,first)).json(),{names:['APP_SECRET'],activeNames:[],declared:[],needsRedeploy:false})
   assert.ok(!JSON.stringify(db).includes('fake-secret'))
   const project=db.projects[0]
   project.active='active'

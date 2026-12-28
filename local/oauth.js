@@ -45,17 +45,18 @@ function attach(app,issue,{config=credentials,exchange=redeem}={}){
     const workflowAccess=req.query.access==='workflow'||(production&&!postman)
     const privateAccess=workflowAccess||req.query.access==='private'
     flows.set(state,{verifier,binding:digest(binding),challenge,postman,privateAccess,workflowAccess,until:Date.now()+600000})
-    res.cookie('atlas_flow',binding,{path:'/auth/github/callback',httpOnly:true,secure:production,sameSite:'lax',maxAge:600000})
+    res.cookie('atlas_flow_'+state,binding,{path:'/auth/github/callback',httpOnly:true,secure:production,sameSite:'lax',maxAge:600000})
     const params=new URLSearchParams({client_id:cfg.client_id,redirect_uri:callback,state,scope:workflowAccess?'read:user repo workflow':privateAccess?'read:user repo':'read:user',code_challenge:digest(verifier),code_challenge_method:'S256'})
     res.redirect('https://github.com/login/oauth/authorize?'+params)
   })
   app.get('/auth/github/callback',async(req,res)=>{
     const {code,state}=req.query
     const flow=flows.get(state)
-    const binding=req.headers.cookie?.match(/(?:^|; *)atlas_flow=([\w-]+)/)?.[1]
+    const cookieName=typeof state==='string'&&/^[\w-]{43}$/.test(state)?'atlas_flow_'+state:null
+    const binding=cookieName&&req.headers.cookie?.match(new RegExp('(?:^|; *)'+cookieName+'=([\\w-]+)'))?.[1]
     if(!flow || flow.until<=Date.now() || !binding || digest(binding)!==flow.binding)return res.status(403).send('Invalid or expired sign-in. Start again.')
     flows.delete(state)
-    res.clearCookie('atlas_flow',{path:'/auth/github/callback'})
+    res.clearCookie(cookieName,{path:'/auth/github/callback'})
     if(!code||typeof code!=='string')return res.status(400).send('GitHub authorization cancelled. Return to Atlas to retry.')
     try{
       const data=await exchange(config(),code,flow.verifier)

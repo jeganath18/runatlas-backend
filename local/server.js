@@ -25,6 +25,7 @@ function create({dir,root,oauth,cloud,edgePort=80,provider=new LocalComputeProvi
   const passwordHash=hash(loginSecret)
   const production=!!cloud&&process.env.NODE_ENV==='production'
   const sessionMs=production?7*86400000:3600000
+  const browserSessionMax=30*86400000
   const sessions=require('./sessions').sessionStore(dir,Buffer.from(loginSecret,'utf8'),production)
   const state=path.join(dir,'state.json')
   const db=cloud?cloud.read():fs.existsSync(state)?JSON.parse(fs.readFileSync(state)):{projects:[],jobs:[],domains:[]}
@@ -71,7 +72,8 @@ function create({dir,root,oauth,cloud,edgePort=80,provider=new LocalComputeProvi
   const payment=hosted&&plans.attachWebhook(app,db,save,production,cloud.config.users)
   function issue(session,req,res){
     const token=secret()
-    sessions.set(hash(token).toString('hex'),{...session,until:Date.now()+sessionMs})
+    const startedAt=Date.now()
+    sessions.set(hash(token).toString('hex'),{...session,startedAt,until:startedAt+sessionMs})
     const result={account:session.account,privateAccess:session.privateAccess,workflowAccess:session.workflowAccess===true,expiresIn:sessionMs/1000,plan:'free'}
     if(production&&req?.get('Origin')===require('./oauth').frontend){
       const previous=req.headers.cookie?.match(/(?:^|; *)__Host-atlas_session=([a-f0-9]{64})(?:;|$)/)?.[1]
@@ -99,10 +101,20 @@ function create({dir,root,oauth,cloud,edgePort=80,provider=new LocalComputeProvi
     const useCookie=cookie&&(webOrigin||!bearer)
     if(useCookie&&!['GET','HEAD'].includes(req.method)&&!webOrigin)return res.sendStatus(403)
     const token=useCookie?cookie:bearer
-    if(!token)return res.sendStatus(401)
+    if(!token)return res.status(401).json({code:'SESSION_REQUIRED',error:'Sign in to RunAtlas again.'})
     req.key=hash(token).toString('hex')
     req.session=sessions.get(req.key)
-    if(!(req.session?.until>Date.now()))return res.sendStatus(401)
+    const now=Date.now()
+    if(!(req.session?.until>now))return res.status(401).json({code:'SESSION_REQUIRED',error:'Your RunAtlas session expired.'})
+    if(useCookie&&webOrigin&&req.path!=='/logout'&&req.session.until-now<sessionMs-86400000){
+      req.session.startedAt??=req.session.until-sessionMs
+      const until=Math.min(now+sessionMs,req.session.startedAt+browserSessionMax)
+      if(until>req.session.until){
+        req.session.until=until
+        sessions.set(req.key,req.session)
+        res.cookie(cookieName,token,{...cookieOptions,maxAge:until-now})
+      }
+    }
     if(cloud&&!hosted&&!cloud.config.users.includes(req.session.account?.id))return res.sendStatus(403)
     next()
   })
@@ -301,21 +313,29 @@ function create({dir,root,oauth,cloud,edgePort=80,provider=new LocalComputeProvi
   })
   if(hosted){
     const envPath='/projects/:slug/environment'
-    const names=id=>runtimeEnv.get(id).map(entry=>entry.name).sort()
-    app.get(envPath,(req,res)=>res.json({names:names(req.project.id)}))
+    const envStatus=project=>{
+      const saved=runtimeEnv.get(project.id)
+      const active=runtimeEnv.forDeployment(project.active)
+      const byName=entries=>entries.map(({name})=>name).sort()
+      const activeByName=new Map(active.map(({name,value})=>[name,value]))
+      return {names:byName(saved),activeNames:byName(active),declared:project.github?.declaredVariables,
+        needsRedeploy:!!project.active&&(active.length!==saved.length||saved.some(({name,value})=>activeByName.get(name)!==value))}
+    }
+    app.get(envPath,(req,res)=>res.json(envStatus(req.project)))
     app.post(envPath,(req,res)=>{
       const id=req.project.id
       const {name,value}=req.body||{}
       check(!req.project.removing,'Project cleanup is in progress')
       runtimeEnv.set(id,[...runtimeEnv.get(id).filter(item=>item.name!==name),{name,value}])
-      save();res.json({names:names(id)})
+      save();res.json(envStatus(req.project))
     })
     app.delete(envPath,(req,res)=>{
       const id=req.project.id
       check(!req.project.removing,'Project cleanup is in progress')
       runtimeEnv.set(id,runtimeEnv.get(id).filter(item=>item.name!==req.body?.name))
-      save();res.json({names:names(id)})
+      save();res.json(envStatus(req.project))
     })
+    app.get('/projects/:slug/analytics',(req,res)=>res.json({pages:cloud.analytics?.read(req.project.id)||[]}))
   }
   if(hosted)app.post('/projects/:slug/build-pr',async(req,res)=>{
     check(req.body?.confirm===req.project.github.repository,'Confirm the repository')

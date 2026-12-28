@@ -38,6 +38,7 @@ class CloudRuntime {
     this.scheduler=new Scheduler(path.join(dir,'cloud.sqlite'),providers(config),config)
     this.members=new Map()
     this.packageAuth=new Map()
+    if(config.publicLaunch)this.analytics=require('./analytics').create(this.scheduler)
   }
   read(){
     const row=this.scheduler.get('SELECT body FROM control WHERE id=1')
@@ -230,7 +231,7 @@ class CloudRuntime {
     const node=p?.active&&this.scheduler.route(p.active)
     if(!node)return
     const group=this.members.get(node.pool)
-    if(group?.until>Date.now()&&group.ids.includes(node.instance))return {node,id:p.active,domain}
+    if(group?.until>Date.now()&&group.ids.includes(node.instance))return {node,id:p.active,domain,projectId:p.id}
   }
   edge(db,req,res){
     try{
@@ -242,6 +243,7 @@ class CloudRuntime {
       const host=normalize(req.headers.host)
       const route=this.route(db,host)
       check(route&&req.url.startsWith('/'),'Unknown route')
+      if(this.analytics?.serve(route.projectId,host,req,res,url.pathname))return
       if(route.domain&&req.headers['x-forwarded-proto']==='https'&&route.domain.tlsStatus!=='issued'){
         route.domain.tlsStatus='issued';this.save(db)
       }
