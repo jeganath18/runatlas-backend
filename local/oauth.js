@@ -32,7 +32,8 @@ function attach(app,issue,{config=credentials,exchange=redeem}={}){
   }
   const timer=setInterval(sweep,60000)
   timer.unref()
-  app.get('/auth/github/status',(req,res)=>res.json({configured:!!config()}))
+  const appSlug=production&&process.env.RUNATLAS_APP_ENABLED==='true'?process.env.GITHUB_APP_SLUG:null
+  app.get('/auth/github/status',(req,res)=>res.json({configured:!!config(),githubApp:appSlug}))
   app.get('/auth/github/start',(req,res)=>{
     const cfg=config()
     if(!cfg)return res.status(503).send('GitHub login is not configured.')
@@ -42,11 +43,12 @@ function attach(app,issue,{config=credentials,exchange=redeem}={}){
     const postman=req.query.client==='postman'
     const challenge=req.query.challenge
     if(!postman && !/^[\w-]{43}$/.test(challenge||''))return res.sendStatus(400)
+    const appOnly=!!appSlug&&!postman&&req.query.access==='app'
     const workflowAccess=req.query.access==='workflow'||(production&&!postman)
     const privateAccess=workflowAccess||req.query.access==='private'
-    flows.set(state,{verifier,binding:digest(binding),challenge,postman,privateAccess,workflowAccess,until:Date.now()+600000})
+    flows.set(state,{verifier,binding:digest(binding),challenge,postman,appOnly,privateAccess,workflowAccess,until:Date.now()+600000})
     res.cookie('atlas_flow_'+state,binding,{path:'/auth/github/callback',httpOnly:true,secure:production,sameSite:'lax',maxAge:600000})
-    const params=new URLSearchParams({client_id:cfg.client_id,redirect_uri:callback,state,scope:workflowAccess?'read:user repo workflow':privateAccess?'read:user repo':'read:user',code_challenge:digest(verifier),code_challenge_method:'S256'})
+    const params=new URLSearchParams({client_id:cfg.client_id,redirect_uri:callback,state,scope:appOnly?'read:user':workflowAccess?'read:user repo workflow':privateAccess?'read:user repo':'read:user',code_challenge:digest(verifier),code_challenge_method:'S256'})
     res.redirect('https://github.com/login/oauth/authorize?'+params)
   })
   app.get('/auth/github/callback',async(req,res)=>{
@@ -64,11 +66,11 @@ function attach(app,issue,{config=credentials,exchange=redeem}={}){
       if(production&&process.env.ATLAS_PUBLIC!=='true'&&!process.env.ATLAS_TRUSTED_USERS?.split(',').includes(String(account.id)))return res.redirect(frontend+'/login?access=invite')
       const ticket=random()
       const scopes=data.scope?.split(/[, ]+/)||[]
-      const privateAccess=flow.privateAccess&&scopes.includes('repo')
-      const workflowAccess=flow.workflowAccess&&privateAccess&&scopes.includes('workflow')
+      const privateAccess=flow.appOnly||flow.privateAccess&&scopes.includes('repo')
+      const workflowAccess=flow.appOnly||flow.workflowAccess&&privateAccess&&scopes.includes('workflow')
       if(production&&!flow.postman&&!workflowAccess)return res.redirect(frontend+'/login?access=permissions')
       tickets.set(digest(ticket),{until:Date.now()+90000,challenge:flow.postman?null:flow.challenge,
-        session:{account,access:data.access_token,privateAccess,workflowAccess}})
+        session:{account,access:flow.appOnly?undefined:data.access_token,appOnly:flow.appOnly,privateAccess,workflowAccess}})
       if(flow.postman)return res.type('text/plain').send('GitHub authorization complete. Paste this single-use code into your private Postman loginCode variable within 90 seconds. Do not share it.\n\n'+ticket)
       res.redirect(frontend+'/auth/callback#'+ticket)
     }catch{return res.status(502).send('GitHub sign-in failed. Check the OAuth App credentials and callback URL, then retry.')}

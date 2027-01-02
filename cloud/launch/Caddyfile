@@ -13,12 +13,14 @@ jeganath.runatlas.tech {
 runatlas.tech, app.runatlas.tech {
     @console {
         host runatlas.tech
-        path /login /auth/* /dashboard /deployments /deployments/* /repositories /pricing
+        path /login /auth/* /dashboard /deployments /deployments/* /repositories /pricing /admin
     }
     redir @console https://app.runatlas.tech{uri} 302
     redir /docs /docs/ 308
     redir /compare /compare/ 308
-    @consolePages path /login /auth/* /dashboard /deployments /deployments/* /repositories /pricing
+    redir /vercel-alternative /vercel-alternative/ 308
+    redir /deploy-app /deploy-app/ 308
+    @consolePages path /login /auth/* /dashboard /deployments /deployments/* /repositories /pricing /admin
     header @consolePages X-Robots-Tag "noindex"
     encode zstd gzip
     header {
@@ -34,12 +36,19 @@ runatlas.tech, app.runatlas.tech {
     rewrite / /index.html
     rewrite /docs/ /docs/index.html
     rewrite /compare/ /compare/index.html
+    rewrite /vercel-alternative/ /vercel-alternative/index.html
+    rewrite /deploy-app/ /deploy-app/index.html
     try_files {path} =404
     file_server
 }
 
 api.runatlas.tech {
-    request_body {
+    @githubPush path /webhooks/github/push/*
+    @otherApi not path /webhooks/github/push/*
+    request_body @githubPush {
+        max_size 2MB
+    }
+    request_body @otherApi {
         max_size 16KB
     }
     reverse_proxy 127.0.0.1:5001 {

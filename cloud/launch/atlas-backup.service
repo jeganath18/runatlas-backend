@@ -1,0 +1,13 @@
+[Unit]
+Description=RunAtlas verified SQLite backup
+
+[Service]
+Type=oneshot
+User=atlas-control
+Group=atlas-control
+UMask=0077
+ExecStart=/usr/bin/node /opt/atlas/cedar/cloud/backups.js
+NoNewPrivileges=yes
+ProtectSystem=strict
+PrivateTmp=yes
+ReadWritePaths=/opt/atlas/cedar/cloud/private

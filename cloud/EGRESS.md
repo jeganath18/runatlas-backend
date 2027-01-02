@@ -1,0 +1,11 @@
+# Outbound access for production apps
+
+RunAtlas uses an internal Docker bridge per workload. For apps that need an external service, a project owner can opt into outbound access for the next production deployment. Use the service's public IPv4 endpoint with TLS and store credentials in RunAtlas runtime variables. The firewall allows TCP 443 for HTTPS and common database TCP ports 1433, 3306, 5432, 6379, 6380, 6432, 6543, 25060 and 27017. Private IPs, other workload bridges, host ports, AWS link-local metadata, IPv6 and SMTP remain blocked. DNS uses the designated public resolvers. Private previews use the internal network. Redeploy or stop a running app to remove an existing grant after changing the setting.
+
+## Operations
+
+Start on a dedicated staging node or use a scoped canary on an isolated bridge. The egress policy reserves host bridge interfaces beginning with `raeg`. It requires the `nftables` tools, Docker's usual bridge NAT and a single public IPv4 uplink. Keep the agent's guard in place across firewall management changes. Install `launch/egress-guard.sh` at `/opt/atlas/cedar/cloud/launch/egress-guard.sh` with mode 755. Install `launch/atlas-egress.service` in systemd. Start the service before setting `ATLAS_PUBLIC_EGRESS=true` on the control plane. Build the public site with `VITE_PUBLIC_EGRESS=true npm run build` after the feature is enabled. Schedule service upgrades and include the guard in the agent's boot order on each worker, using a systemd drop-in with `Requires=atlas-egress.service` and `After=atlas-egress.service` for workers that offer outbound access.
+
+Before opening the feature, verify from a sandbox that HTTP ingress and HTTPS egress work, verify a TLS database connection using a test credential, and test denials to host ports, metadata, private endpoints and another app bridge. Verify denial after failure and reboot. Monitor network traffic costs and failed connections. The shared guard rate-limits new connections. Use small database connection pools and explicit timeouts.
+
+To roll back, disable the feature and stop or replace any deployments on egress bridges before removing the firewall. Stopping the guard service removes its readiness marker and keeps the firewall installed.

@@ -53,6 +53,12 @@ class Scheduler {
       const desired=[]
       for(const j of this.active(id)){
         const report=reports[JSON.parse(j.spec).emulate?j.id+'-qemu':j.id]
+        if(j.status==='parking'){
+          // Stop the sandbox but retain the digest on this worker for credential-free wake.
+          if(report==='stopped')this.finish(j,'sleeping')
+          else desired.push({id:j.id,action:'stop',emulate:!!JSON.parse(j.spec).emulate})
+          continue
+        }
         if(j.status==='stopping'){
           if(report==='stopped')this.finish(j,'stopped')
           else desired.push({id:j.id,action:'stop',image:JSON.parse(j.spec).image,emulate:!!JSON.parse(j.spec).emulate})
@@ -68,7 +74,7 @@ class Scheduler {
     })
   }
   finish(job,status){this.run('UPDATE jobs SET status=?,changed=? WHERE id=?',status,this.clock(),job.id)}
-  active(id){return this.all("SELECT * FROM jobs WHERE node=? AND status IN ('assigned','running','stopping')",id)}
+  active(id){return this.all("SELECT * FROM jobs WHERE node=? AND status IN ('assigned','running','stopping','parking','waking')",id)}
   route(id){
     return this.get(`SELECT nodes.* FROM jobs JOIN nodes ON nodes.id=jobs.node
       WHERE jobs.id=? AND jobs.status='running' AND nodes.seen>=? AND nodes.draining=0`,id,this.clock()-ttl)
@@ -86,7 +92,8 @@ class Scheduler {
   place(){
     return this.transaction(()=>{
       for(const j of this.all("SELECT * FROM jobs WHERE status='waiting' ORDER BY created,rowid")){
-        const choices=this.inventory().filter(n=>n.status==='ready'&&n.arch===j.arch&&n.disk>=2048&&
+        const {requiredNode}=JSON.parse(j.spec)
+        const choices=this.inventory().filter(n=>n.status==='ready'&&n.arch===j.arch&&n.disk>=2048&&(!requiredNode||n.id===requiredNode)&&
           n.availableCpu>=j.cpu&&n.availableRam>=j.ram&&(this.config.publicLaunch||n.owners.every(owner=>owner===j.owner)))
         choices.sort((a,b)=>a.price-b.price||a.availableRam-b.availableRam||a.id.localeCompare(b.id))
         if(!choices.length)continue
@@ -98,6 +105,10 @@ class Scheduler {
   drain(id){
     check(!this.active(id).length,'Cannot drain an occupied node')
     check(this.run('UPDATE nodes SET draining=1 WHERE id=?',id).changes===1,'Node missing')
+  }
+  canExpand(spec){
+    return !spec.requiredNode&&this.config.write&&this.providers.some(({pool:p})=>
+      p.arch===spec.arch&&p.managed&&p.price<=this.config.budget)
   }
   async scale(){
     if(this.scaling||!(this.config.write||this.config.simulated))return
@@ -113,7 +124,9 @@ class Scheduler {
       const nodes=this.inventory()
       const stable=inventory.filter(g=>g.ids.length===g.size&&g.ids.every(id=>nodes.some(n=>n.pool===g.provider.pool.id&&n.instance===id&&n.status==='ready')))
       for(const j of pending){
-        const chosen=stable.filter(({provider:{pool:p},size})=>p.arch===j.arch&&(!this.config.standalone||p.arch==='amd64')&&size<p.max&&cost+p.price<=this.config.budget)
+        if(JSON.parse(j.spec).requiredNode)continue
+        if(inventory.some(g=>g.provider.pool.arch===j.arch&&g.size>0&&!stable.includes(g)))continue
+        const chosen=stable.filter(({provider:{pool:p},size})=>p.arch===j.arch&&(!this.config.standalone||p.managed)&&size<p.max&&cost+p.price<=this.config.budget)
           .sort((a,b)=>a.provider.pool.price-b.provider.pool.price)[0]
         if(!chosen)continue
         const {provider,size}=chosen
@@ -124,7 +137,8 @@ class Scheduler {
       }
       for(const n of nodes.sort((a,b)=>b.price-a.price)){
         const group=stable.find(g=>g.provider.pool.id===n.pool&&g.ids.includes(n.instance))
-        if(!group||group.size<=group.provider.pool.min||n.owners.length||now-n.idle<this.config.idleMs||pending.some(j=>j.arch===n.arch))continue
+        if(this.get("SELECT 1 FROM jobs WHERE node=? AND status='sleeping'",n.id))continue
+        if(!group||this.config.standalone&&!group.provider.pool.managed||group.size<=group.provider.pool.min||n.owners.length||now-n.idle<this.config.idleMs||pending.some(j=>j.arch===n.arch))continue
         this.drain(n.id)
         this.run("INSERT OR REPLACE INTO scales VALUES (?,'down',?)",n.pool,now)
         try{await group.provider.terminateNode(n.instance,group.size)}

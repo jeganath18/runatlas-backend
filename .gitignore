@@ -21,3 +21,9 @@
 
 # Generated framework sample output
 /samples/spring/target/
+
+.DS_Store
+
+__pycache__/
+
+*.pyc

@@ -40,8 +40,9 @@ function config(e,simulated=false){
   }
   const budget=simulated?1:Number(e.ATLAS_BUDGET_USD_HOUR)
   const idle=Number(e.ATLAS_IDLE_MINUTES||30)
-  const result={pools,budget,simulated,standalone,write:standalone?e.ATLAS_MANAGE_X86==='true':!simulated&&e.ATLAS_ALLOW_SCALING==='true',idleMs:idle*60000,
+  const result={pools,budget,simulated,standalone,write:standalone?(e.ATLAS_MANAGE_X86==='true'||e.ATLAS_MANAGE_ARM_WORKERS==='true'):!simulated&&e.ATLAS_ALLOW_SCALING==='true',idleMs:idle*60000,
     project:e.GCP_PROJECT,subscription:e.AZURE_SUBSCRIPTION_ID,resourceGroup:e.AZURE_RESOURCE_GROUP,
+    publicEgress:standalone&&e.ATLAS_PUBLIC_EGRESS==='true',
     publicLaunch:standalone&&e.ATLAS_PUBLIC==='true'&&e.ATLAS_BUILDER==='github-actions',published:e.ATLAS_BUILDER==='github-actions'&&standalone,registry:e.ATLAS_IMAGE_REPO,base:e.ATLAS_BASE_DOMAIN&&normalize(e.ATLAS_BASE_DOMAIN)}
   check(Number.isFinite(idle)&&idle>=10,'Idle time must be at least ten minutes')
   check(new Set(pools.map(p=>p.provider+'/'+p.name)).size===pools.length,'Use separate native architecture pools')

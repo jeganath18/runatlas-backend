@@ -28,6 +28,9 @@ jobs:
           SOURCE_SHA: '@SOURCE_SHA@'
           DEPLOYMENT: '@DEPLOYMENT@'
           ARCH: '@ARCH@'
+          CACHE_DIGEST: '@CACHE_DIGEST@'
+          CACHE_ARCH: '@CACHE_ARCH@'
+          BUILD_ROOT: '@BUILD_ROOT@'
         run: |
           set -euo pipefail
           image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/atlas-${GITHUB_REPOSITORY#*/}"
@@ -35,11 +38,15 @@ jobs:
           printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           unset GHCR_TOKEN
           build() {
-            docker buildx build --platform "linux/$1" --push \
+            local cache=()
+            if [[ "$CACHE_ARCH" == "$1" && -n "$CACHE_DIGEST" ]]; then
+              cache+=(--cache-from "type=registry,ref=$image@$CACHE_DIGEST")
+            fi
+            docker buildx build --pull --cache-to type=inline "${cache[@]}" --platform "linux/$1" --push \
               --file .github/atlas/Dockerfile --tag "$image:$SOURCE_SHA-$1-$DEPLOYMENT" \
               --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
               --label "org.opencontainers.image.revision=$SOURCE_SHA" \
-              --metadata-file "$RUNNER_TEMP/atlas.json" .
+              --metadata-file "$RUNNER_TEMP/atlas.json" "$BUILD_ROOT"
           }
           if ! build "$ARCH"; then
             if [[ "$ARCH" != arm64 || '@FALLBACK@' != yes ]]; then exit 1; fi
@@ -49,6 +56,22 @@ jobs:
           digest=$(jq -er '."containerimage.digest"' "$RUNNER_TEMP/atlas.json")
           [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
           printf 'arch=%s\ndigest=%s\n' "$ARCH" "$digest" >> "$GITHUB_OUTPUT"
+
+  dependencies:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Scan dependencies for known vulnerabilities
+        uses: anchore/scan-action@1638637db639e0ade3258b51db49a9a137574c3e
+        with:
+          path: '@SCAN_ROOT@'
+          output-format: table
+          fail-build: false
 
   handoff:
     needs: build

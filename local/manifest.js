@@ -5,14 +5,23 @@ const path=require('node:path')
 const {check,nodeEntries}=require('./plan')
 const keep=/^(\.dockerignore|Dockerfile|package\.json|composer\.json|requirements\.txt|pyproject\.toml|pom\.xml|build\.gradle(\.kts)?|[\w.-]+\.csproj)$/
 const environmentTemplate=/^\.env(?:\.[a-z0-9_-]+)*\.(?:example|sample|template)$/i
-async function snapshot(dir,meta,session,api){
+async function revision(meta,session,api,ref){
   const repo=meta.full_name
-  const branch=meta.default_branch
+  const branch=ref||meta.default_branch
   const get=s=>api('repos/'+repo+'/'+s,session.access)
   const {sha}=await get('commits/'+encodeURIComponent(branch))
   check(/^[a-f0-9]{40}$/.test(sha),'Invalid SHA')
   const {tree,truncated}=await get('git/trees/'+sha+'?recursive=1')
   check(!truncated,'Project tree is too large')
+  return {sha,tree,branch}
+}
+async function snapshot(dir,meta,session,api,ref,root='',loaded){
+  const repo=meta.full_name
+  const get=s=>api('repos/'+repo+'/'+s,session.access)
+  const {sha,tree:full,branch}=loaded||await revision(meta,session,api,ref)
+  const {scoped,roots}=require('./discovery')
+  const tree=scoped(full,root)
+  if(root)check(roots(full).includes(root),'Service folder not found')
   const source=randomUUID(),dest=path.join(dir,'imports',source)
   await fs.mkdir(dest,{recursive:true,mode:0o700})
   try{
@@ -45,8 +54,19 @@ async function snapshot(dir,meta,session,api){
       await fs.mkdir(path.dirname(path.join(dest,name)),{recursive:true})
       await fs.writeFile(path.join(dest,name),'present',{flag:'wx',mode:0o600})
     }
-    return {source,github:{userId:session.account.id,repositoryId:meta.id,repository:repo,private:meta.private,ref:branch,sha,
+    const staticSite=root.split('/').at(-1)==='runatlas-static'
+    const server=tree.find(v=>v.type==='blob'&&v.mode!=='120000'&&/^(server|app|index)\.[cm]?js$/.test(v.path)&&v.size<=65536&&/^[a-f0-9]{40}$/.test(v.sha))
+    let portHint,loopback
+    if(server&&files.has('package.json')&&!files.has('Dockerfile')&&!staticSite){
+      const pkg=JSON.parse(await fs.readFile(path.join(dest,'package.json'),'utf8'))
+      if(!pkg.scripts?.build&&(!pkg.scripts?.start||pkg.scripts.start.includes(server.path))){
+        const text=Buffer.from((await get('git/blobs/'+server.sha)).content,'base64').toString('utf8')
+        portHint=require('./insights').portHint(text)
+        loopback=/\.listen\([^)]*['"](?:localhost|127\.0\.0\.1)['"]/.test(text)||undefined
+      }
+    }
+    return {source,github:{...(staticSite?{staticSite}:{}),...(portHint?{portHint}:{}),...(loopback?{loopback}:{}),...(root?{root}:{}),userId:session.account.id,repositoryId:meta.id,repository:repo,private:meta.private,ref:branch,sha,
       declaredVariables:[...declared].sort().slice(0,100)}}
   }catch(e){await fs.rm(dest,{recursive:true,force:true});throw e}
 }
-module.exports={snapshot}
+module.exports={snapshot,revision}

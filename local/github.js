@@ -17,7 +17,7 @@ async function api(endpoint,access,binary=false){
       r=await fetch(target,{signal,redirect:'error'})
     }
     if(r.status===401)throw Object.assign(Error('GitHub authorization has expired. Reconnect GitHub in Repositories.'),{githubUnauthorized:true})
-    if(!r.ok)throw Error()
+    if(!r.ok)throw Object.assign(Error(),{status:r.status})
     const chunks=[]
     let length=0
     for await(const part of r.body){
@@ -29,6 +29,7 @@ async function api(endpoint,access,binary=false){
     return binary?bytes:JSON.parse(bytes.toString())
   }catch(e){
     if(e.githubUnauthorized)throw e
+    if([502,503,504].includes(e.status)||e.message==='fetch failed')throw Object.assign(Error('GitHub temporarily unavailable'),{status:e.status||503})
     if(binary && e instanceof RangeError)throw Error('GitHub archive exceeds 96 MiB')
     if(signal.aborted)throw Error('GitHub download timed out')
     throw Error('GitHub request failed. Check sign-in, repository access, ref and archive size.')}

@@ -11,7 +11,7 @@ const endpoint='/github/actions/handoff'
 const branchPrefix='runatlas/deploy-'
 const workflowPath='.github/workflows/atlas-one-click.yml'
 
-function create({request=api,verify=identity.verify,sleep=wait}={}){
+function create({cancel,request=api,verify=identity.verify,sleep=wait}={}){
   const active=new Map()
   async function handoff(req,res){
     let claims
@@ -28,7 +28,7 @@ function create({request=api,verify=identity.verify,sleep=wait}={}){
     return res.json({state:'waiting'})
   }
 
-  async function start(job,project,meta,session,source,change){
+  async function start(job,project,meta,session,source,change,previous,checkHead){
     const ref='refs/heads/'+branchPrefix+job.id
     const branch=ref.slice('refs/heads/'.length)
     const repository=project.github.repository
@@ -50,7 +50,14 @@ function create({request=api,verify=identity.verify,sleep=wait}={}){
     const parent=await requestRepo('git/commits',{message:'Prepare isolated RunAtlas build branch',parents:[job.commitSha],tree:clean.sha})
     const files=generate(source)
     delete files['.github/workflows/atlas-build.yml']
+    // Import only the active production image for this project, never an untrusted preview.
+    const cache=previous?.id===project.active&&previous?.slug===job.slug&&previous?.environment==='production'&&
+      previous.status==='RUNNING'&&/^sha256:[a-f0-9]{64}$/.test(previous.buildImage?.digest)&&
+      build.platforms.includes(previous.buildImage.arch)?previous.buildImage:null
     files[workflowPath]=fs.readFileSync(path.join(__dirname,'templates/atlas-one-click.yml'),'utf8')
+      .replace('@CACHE_DIGEST@',cache?.digest||'').replace('@CACHE_ARCH@',cache?.arch||'')
+      .replace('@SCAN_ROOT@',require('./discovery').rootDir(project.github.root)||'.')
+      .replace('@BUILD_ROOT@',require('./discovery').rootDir(project.github.root)||'.')
       .replace('@SOURCE_SHA@',job.commitSha).replace('@DEPLOYMENT@',job.id)
       .replace('@ARCH@',startArch).replace('@FALLBACK@',fallback?'yes':'no')
     const next=await requestRepo('git/trees',{base_tree:clean.sha,tree:Object.entries(files)
@@ -78,7 +85,17 @@ function create({request=api,verify=identity.verify,sleep=wait}={}){
       change('BUILDING')
       const until=Date.now()+30*60*1000
       const query=new URLSearchParams({branch,event:'push',per_page:'5'})
+      let verifyAt=Date.now()+20000
       while(Date.now()<until){
+        if(checkHead&&Date.now()>=verifyAt&&!build.result){
+          verifyAt=Date.now()+20000
+          try{await checkHead()}catch(error){
+            if(error.branchMoved||/changed or closed|paused/.test(error.message)){
+              if(build.runId&&cancel)await cancel(project,build.runId).catch(()=>{})
+              throw error
+            }
+          }
+        }
         if(build.result){
           job.buildUrl='https://github.com/'+repository+'/actions/runs/'+build.result.run
           return {...build.result,finish}
@@ -90,6 +107,7 @@ function create({request=api,verify=identity.verify,sleep=wait}={}){
         const run=result.workflow_runs?.find(r=>r.head_sha===workflow.sha&&r.head_repository?.id===meta.id&&
           r.path?.split('@')[0]===workflowPath)
         if(run){
+          if(Number.isSafeInteger(run.id))build.runId=run.id
           job.buildUrl='https://github.com/'+repository+'/actions/runs/'+run.id
           if(run.status==='completed')throw Error('GitHub Actions did not hand off the image. Open the build logs.')
         }

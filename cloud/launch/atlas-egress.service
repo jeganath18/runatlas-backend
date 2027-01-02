@@ -1,0 +1,14 @@
+[Unit]
+Description=RunAtlas public egress firewall
+After=network-online.target
+Wants=network-online.target
+Before=atlas-agent.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/atlas/cedar/cloud/launch/egress-guard.sh
+ExecStop=/usr/bin/rm -f /run/atlas-egress/ready
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

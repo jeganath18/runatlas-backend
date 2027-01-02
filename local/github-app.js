@@ -24,7 +24,7 @@ async function api(route,token,body,method=body?'POST':'GET'){
     method,redirect:'error',signal:AbortSignal.timeout(20000),
     headers:{Authorization:'Bearer '+token,Accept:'application/vnd.github+json','Content-Type':'application/json'},
     body:body?JSON.stringify(body):undefined})
-  check(res.ok,'GitHub App request failed ('+res.status+'). Check the installation and selected repository.')
+  if(!res.ok)throw Object.assign(Error('GitHub App request failed ('+res.status+'). Check the installation and selected repository.'),{status:res.status})
   return res.status===204?undefined:res.json()
 }
 async function inspect(repo,env=settings(),request=api,auth=jwt){

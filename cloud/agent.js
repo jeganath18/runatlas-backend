@@ -29,6 +29,8 @@ function validate(id,s,registry){
     /^sha256:[a-f0-9]{64}$/.test(s.image.split('@')[1])&&s.image.split('@').length===2,'Unapproved image')
   check(s.arch===arch&&(!s.emulate||arch==='arm64')&&((s.cpu===750&&[512,1024].includes(s.ram))||(s.cpu===330&&s.ram===256))&&Number.isInteger(s.port)&&s.port>0&&s.port<65536,'Invalid runtime request')
   check(/^\/[a-zA-Z0-9_./-]{0,150}$/.test(s.healthPath),'Invalid health path')
+  check(s.publicEgress === undefined || s.publicEgress === true,'Invalid outbound policy')
+  if(s.publicEgress)check(require('./egress').enabled(),'Outbound network guard is unavailable')
 }
 function emulation(image,override){
   const args=override||[...(image.Config.Entrypoint||[]),...(image.Config.Cmd||[])]
@@ -55,10 +57,12 @@ function runtimeLogs(id){
 class Agent {
   constructor(registry){this.registry=registry;this.emulated=new Set();this.jobs=new Map();this.state=new Map();this.busy=new Set()}
   reports(){return Object.fromEntries(Array.from(this.state,([id,value])=>[this.emulated.has(id)?id+'-qemu':id,value]))}
-  async apply({id,action,spec,emulate,image:stopImage,auth,environment}){
+  async apply({id,action,spec,emulate,image:stopImage,auth,environment},adoptOnly=false){
     if(!/^[a-f0-9-]{36}$/.test(id)||this.busy.has(id))return
+    if(adoptOnly)check(action==='run','Invalid recovery request')
     this.busy.add(id)
     const runtime=new LocalComputeProvider()
+    let preserve=action==='run'&&!this.jobs.has(id)
     try{
       if(action==='stop'){
         if(emulate)this.emulated.add(id)
@@ -72,27 +76,43 @@ class Agent {
       validate(id,spec,this.registry)
       const previous=this.jobs.get(id)
       if(previous){
-        check(await runtime.running(previous),'Runtime lost')
-        const r=await fetch('http://'+previous.bridgeIP+':'+previous.hostPort+spec.healthPath,{signal:AbortSignal.timeout(3000),redirect:'manual'})
-        await r.body?.cancel()
-        check(r.status>=200&&r.status<400,'Health lost')
+        this.state.set(id,await require('./recovery').monitor(previous,runtime,docker))
         return
       }
       this.state.set(id,'starting')
+      const running=await docker('ps','-q','--filter','name=^/atlas-'+id+'$','--filter','label=atlas.local='+id)
+      if(adoptOnly)check(running,'Existing container required')
+      preserve=!!running
       const platform=spec.emulate?'amd64':arch
-      if(spec.privateImage&&!auth){
+      if(running||spec.privateImage&&!auth){
         const cached=await docker('image','ls','--quiet',spec.image)
         check(cached,'Private package authorization expired')
       }else await images.pull(spec,auth)
       const image=JSON.parse(await docker('image','inspect','--format','{{json .}}',spec.image))
       check(image.Architecture===platform&&image.Os==='linux'&&!Object.keys(image.Config.Volumes||{}).length,'Image validation failed')
       if(spec.revision)check(image.Config.Labels?.['org.opencontainers.image.revision']===spec.revision,'Commit mismatch')
-      const plan={architecture:platform,qemu:spec.emulate?emulation(image,spec.qemuArgs):null,memory:spec.ram,cpu:spec.cpu,port:spec.port,existing:spec.nginx,start:spec.staticSite?'nginx':null}
+      const plan={architecture:platform,qemu:spec.emulate?emulation(image,spec.qemuArgs):null,memory:spec.ram,cpu:spec.cpu,port:spec.port,publicEgress:spec.publicEgress,existing:spec.nginx,start:spec.staticSite?'nginx':null}
       const job={id,plan,image:image.Id,options:{healthPath:spec.healthPath}}
+      // An agent restart must not recreate an existing, verified sandbox.
+      if(running){
+        const current=JSON.parse(await docker('inspect','--type','container','--format','{{json .}}','atlas-'+id))
+        job.bridgeIP=require('../local/provider').bridgeAddress(current,job)
+        job.hostPort=plan.port
+        job.recovering=true
+        job.grace=Date.now()+120000
+        this.jobs.set(id,job)
+        this.state.set(id,await require('./recovery').monitor(job,runtime,docker))
+        return
+      }
       await runtime.remove(id)
       await runtime.start(job,plan,spec.nginx?'FROM nginx:alpine':'',()=>{},true,environment)
       this.jobs.set(id,job);this.state.set(id,'healthy')
     }catch{
+      if(preserve){
+        this.state.set(id,'starting')
+        console.error('Existing sandbox could not be verified, retrying without removing it')
+        return
+      }
       this.jobs.delete(id)
       try{
         await runtime.remove(id)
@@ -109,12 +129,25 @@ async function main(){
   const url=new URL('/heartbeat',e.ATLAS_CONTROL_URL)
   check(url.protocol==='https:','HTTPS required')
   const agent=new Agent(e.ATLAS_IMAGE_REPO)
+  // One-shot upgrade handoff: verify the current containers before reporting availability.
+  if(e.ATLAS_RESUME_FILE){
+    const entries=JSON.parse(fs.readFileSync(e.ATLAS_RESUME_FILE,'utf8'))
+    await Promise.all(entries.map(command=>agent.apply(command,true)))
+    check(entries.every(({id})=>agent.state.get(id)==='healthy'),'Could not adopt running sandboxes')
+    if(process.argv.includes('--verify-resume'))return
+  }
+  const sample=require('./resource-metrics').sampler(docker)
   let last=0
   listener(credentials,async(req,res)=>{
     try{
       check(peer(req)==='atlas-control'&&Date.now()-last<45000,'Stale control plane')
       const job=agent.jobs.get(req.headers['x-atlas-instance'])
       check(job&&await new LocalComputeProvider().running(job),'Unavailable runtime')
+      if(req.method==='GET'&&req.url==='/_atlas/runtime-metrics'&&req.headers['x-atlas-runtime-operation']==='metrics'){
+        const output=await sample(job.id)
+        res.writeHead(200,{'Content-Type':'application/json','Cache-Control':'no-store'})
+        return res.end(JSON.stringify(output))
+      }
       if(req.method==='GET'&&req.url==='/_atlas/runtime-logs'&&req.headers['x-atlas-runtime-operation']==='logs'){
         const output=await runtimeLogs(job.id)
         res.writeHead(200,{'Content-Type':'text/plain; charset=utf-8','Cache-Control':'no-store'})

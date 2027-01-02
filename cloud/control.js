@@ -38,6 +38,7 @@ class CloudRuntime {
     this.scheduler=new Scheduler(path.join(dir,'cloud.sqlite'),providers(config),config)
     this.members=new Map()
     this.packageAuth=new Map()
+    if(config.publicLaunch)this.efficiency=require('./efficiency').efficiency(this.scheduler)
     if(config.publicLaunch)this.analytics=require('./analytics').create(this.scheduler)
   }
   read(){
@@ -62,13 +63,14 @@ class CloudRuntime {
       const route=this.route(db,j.slug+'.'+this.config.base)
       const serving=route?.id===j.id
       if(j.serving!==serving){j.serving=serving;changed=true}
+      if(j.staticSite&&this.efficiency?.exists(j.id))continue
       if(!reservation||['failed','stopped'].includes(reservation.status)){
         j.status=reservation?.status==='stopped'?'STOPPED':'FAILED'
         if(j.status==='FAILED'){
           j.failureStage='RUNNING';j.error='Runtime unavailable. Inspect the node and retry.';j.retryable=true
         }
         const p=db.projects.find(p=>p.active===j.id)
-        if(p)delete p.active
+        if(p&&!require('./reliability').restore(db,p,j,this))delete p.active
         if(db.runtimeSnapshots)delete db.runtimeSnapshots[j.id]
         j.updatedAt=new Date().toISOString()
         j.events.push({status:j.status,at:j.updatedAt});changed=true
@@ -110,21 +112,53 @@ class CloudRuntime {
       catch{console.error('Scaling deferred. Check provider inventory and permissions.')}
       finally{syncing=false}
     }
+    if(this.efficiency){
+      const e=this.efficiency
+      // Recover assets left by an interrupted publish before a route was committed.
+      for(const row of s.all('SELECT DISTINCT release FROM assets')){
+        if(!db.jobs.some(j=>j.id===row.release&&j.status==='RUNNING'&&j.staticSite))s.run('DELETE FROM assets WHERE release=?',row.release)
+      }
+      let sampling=false
+      const collect=async()=>{
+        if(sampling)return
+        sampling=true
+        try{
+          e.flush()
+          for(const p of db.projects.filter(p=>p.active&&!p.stopping&&!p.removing)){
+            const id=p.active,row=s.job(id)
+            const up=!!this.healthyDeployment(id)
+            const sample=up&&row?await this.metrics(id).catch(()=>null):null
+            if(!db.projects.includes(p)||p.active!==id||p.removing)continue
+            if(!this.parked(id))e.sample(p.id,up,sample)
+            if(p.idleSleep&&row?.status==='sleeping'&&require('./plans').status(db,p).plan!=='free'&&
+              p.activity?.at(-1)?.action!=='sleep')void e.wake(id).catch(()=>{})
+            if(!e.seen.has(id))e.seen.set(id,Date.now())
+            if(p.idleSleep&&!p.preview&&!p.rollback&&row?.status==='running'&&!this.inFlight?.has(id)&&
+              Date.now()-e.seen.get(id)>=1200000&&require('./plans').status(db,p).plan==='free'&&
+              !db.jobs.some(j=>j.slug===p.slug&&!['RUNNING','STOPPED','FAILED'].includes(j.status))&&
+              s.job(id)?.status==='running'&&JSON.parse(row.spec).privateImage)e.park(id)
+          }
+        }finally{sampling=false}
+      }
+      setInterval(()=>collect().catch(()=>console.error('Sampling deferred')),60000).unref()
+      setInterval(()=>{try{e.flush()}catch{console.error('Traffic summary deferred')}},15000).unref()
+    }
     void reconcile()
     setInterval(reconcile,60000).unref()
     setInterval(()=>{
       s.place()
       this.reconcileJobs(db)
     },3000).unref()
-    setInterval(async()=>{
-      for(const d of db.domains.filter(d=>d.status==='active')){
-        try{
-          if(!await domains.verify(this.config.base,d))throw Error()
-          d.verifiedAt=new Date().toISOString()
-        }catch{d.status='failed';d.tlsStatus='disabled'}
-        this.save(db)
-      }
-    },240000).unref()
+    let checkingDomains=false
+    const refreshDomains=async()=>{
+      if(checkingDomains)return
+      checkingDomains=true
+      try{await domains.refresh(this.config.base,db,()=>this.save(db))}
+      catch{console.error('Domain verification will retry')}
+      finally{checkingDomains=false}
+    }
+    setInterval(refreshDomains,30000).unref()
+    setImmediate(refreshDomains)
   }
   buildImage(job,source,dir,change){
     if(this.config.published)return require('./published').resolveImage(job,source,this.config.registry,change,fetch,this.packageAuth?.get(job.id))
@@ -149,22 +183,60 @@ class CloudRuntime {
     job.plan.placementReason='QEMU failed on ARM64'
     check(await this.attempt(job,project,spec,change),'Native AMD64 deployment failed')
   }
+  async verifyCandidate(job,project){
+    if(job.staticSite)return check(this.efficiency.exists(job.id),'Static export unavailable')
+    const path=job.options?.healthPath||'/'
+    const host=project.slug+'.'+this.config.base
+    const node=this.healthyDeployment(job.id)
+    const stillReady=()=>node&&this.healthyDeployment(job.id)?.id===node.id&&!project.removing&&!project.stopping
+    for(let i=0;i<3;i++){
+      if(i)await wait(1000)
+      check(stillReady(),'Candidate lost readiness before release')
+      await this.probeCandidate(node,job.id,host,path)
+    }
+    check(stillReady(),'Candidate lost readiness before release')
+  }
+  probeCandidate(node,id,host,path){
+    return new Promise((resolve,reject)=>{
+      const fail=()=>reject(Error('New container failed its release check. Traffic was not switched.'))
+      const request=https.get({...this.agentConnection(node),path,signal:AbortSignal.timeout(5000),
+        headers:{host,'x-atlas-instance':id}},response=>{
+          const ok=response.statusCode>=200&&response.statusCode<400
+          response.on('error',fail)
+          response.on('end',()=>ok?resolve():fail())
+          response.resume()
+        })
+      request.on('error',fail)
+    })
+  }
   async attempt(job,project,spec,change){
     const s=this.scheduler
     delete job.node
     change('SCHEDULING')
     s.transaction(()=>{
       if(this.config.standalone)s.run("DELETE FROM jobs WHERE id=? AND status='failed'",job.id)
-      s.submit(job.id,project.owner,spec)
+      const networkSpec = {...spec}
+      delete networkSpec.publicEgress
+      if(this.config.publicEgress && job.publicEgress)networkSpec.publicEgress=true
+      s.submit(job.id,project.owner,networkSpec)
     })
     s.place()
     if(this.config.publicLaunch&&!s.job(job.id).node){
-      s.stop(job.id)
-      throw Error('No free capacity for this deployment. Retry later.')
+      if(!s.canExpand(spec)){
+        s.stop(job.id)
+        throw Error('No spare capacity. Existing apps are unchanged. Retry when a slot opens.')
+      }
+      change('SCALING')
+      void s.scale().catch(()=>console.error('Capacity request deferred'))
     }
+    const placementDeadline=Date.now()+140000
     const until=Date.now()+900000
     while(Date.now()<until){
       const row=s.job(job.id)
+      if(this.config.publicLaunch&&!row.node&&Date.now()>=placementDeadline){
+        s.stop(job.id)
+        throw Error('Worker capacity did not become available in time. Retry later.')
+      }
       if(row.status==='failed'&&this.config.standalone)return false
       if(row.status==='failed')throw Error('Agent rejected the image or workload failed its health check')
       if(row.node&&!job.node){
@@ -187,7 +259,10 @@ class CloudRuntime {
   }
   async remove(id){
     const s=this.scheduler
-    if(!s.job(id))return
+    if(!s.job(id)){
+      if(this.efficiency)s.run('DELETE FROM assets WHERE release=?',id)
+      return
+    }
     s.stop(id)
     for(let i=0;i<45;i++){
       if(['failed','stopped'].includes(s.job(id)?.status))return
@@ -199,13 +274,15 @@ class CloudRuntime {
     return {...this.credentials,hostname:node.address,port:9444,agent:false,
       checkServerIdentity:(host,cert)=>cert.subject.CN===node.id&&new X509Certificate(cert.raw).checkIP(node.address)?undefined:Error('Agent identity mismatch')}
   }
-  async logs(id){
+  logs(id){return this.runtimeRead(id,'logs')}
+  async metrics(id){return JSON.parse(await this.runtimeRead(id,'metrics'))}
+  async runtimeRead(id,operation){
     const node=this.scheduler.route(id)
     const group=node&&this.members.get(node.pool)
     check(group?.until>Date.now()&&group.ids.includes(node.instance),'Runtime is unavailable')
     return new Promise((resolve,reject)=>{
-      const request=https.get({...this.agentConnection(node),path:'/_atlas/runtime-logs',
-        headers:{'x-atlas-instance':id,'x-atlas-runtime-operation':'logs'},signal:AbortSignal.timeout(8000)},response=>{
+      const request=https.get({...this.agentConnection(node),path:'/_atlas/runtime-'+operation,
+        headers:{'x-atlas-instance':id,'x-atlas-runtime-operation':operation},signal:AbortSignal.timeout(8000)},response=>{
         let bytes=0
         const chunks=[]
         response.on('data',chunk=>{
@@ -225,15 +302,40 @@ class CloudRuntime {
   route(db,host){
     const suffix='.'+this.config.base
     const domain=db.domains.find(d=>d.hostname===host&&domains.valid(d))
+    const preview=host.endsWith(suffix)&&/^preview-([a-f0-9-]{36})$/.exec(host.slice(0,-suffix.length))?.[1]
     const p=domain?db.projects.find(p=>p.id===domain.projectId):
+      preview?db.projects.find(p=>p.preview===preview):
       host.endsWith(suffix)&&host!=='edge'+suffix?db.projects.find(p=>p.slug===host.slice(0,-suffix.length)):null
     if(p&&(p.removing||this.config.publicLaunch&&require('./plans').status(db,p).expired))return
-    const node=p?.active&&this.scheduler.route(p.active)
-    if(!node)return
-    const group=this.members.get(node.pool)
-    if(group?.until>Date.now()&&group.ids.includes(node.instance))return {node,id:p.active,domain,projectId:p.id}
+    if(preview&&(!p||p.stopping||!db.jobs.some(j=>j.id===preview&&j.status==='RUNNING'&&j.expiresAt>Date.now())))return
+    const id=preview||p?.active
+    const node=id&&this.healthyDeployment(id)
+    if(node||id&&this.parked(id))return {node,id,domain,projectId:p.id,preview:!!preview,limited:!!p.trafficGuard}
   }
-  edge(db,req,res){
+  parked(id){
+    return !!this.efficiency&&['parking','sleeping','waking'].includes(this.scheduler.job(id)?.status)
+  }
+  healthyDeployment(id){
+    const node=this.scheduler.route(id)
+    if(!node)return this.efficiency?.exists(id)?{staticSite:true}:undefined
+    const group=this.members.get(node.pool)
+    if(group?.until>Date.now()&&group.ids.includes(node.instance))return node
+  }
+  trackRequest(id,res){
+    this.inFlight??=new Map()
+    const flights=this.inFlight
+    flights.set(id,(flights.get(id)||0)+1)
+    res.once('close',()=>{
+      const remaining=flights.get(id)-1
+      if(remaining)flights.set(id,remaining)
+      else flights.delete(id)
+    })
+  }
+  async drainRequests(id){
+    const deadline=Date.now()+30000
+    while(this.inFlight?.has(id)&&Date.now()<deadline)await wait(100)
+  }
+  edge(db,req,res,resumed=false){
     try{
       const url=new URL(req.url,'http://localhost')
       if(url.pathname==='/_atlas/ask'){
@@ -243,13 +345,32 @@ class CloudRuntime {
       const host=normalize(req.headers.host)
       const route=this.route(db,host)
       check(route&&req.url.startsWith('/'),'Unknown route')
-      if(this.analytics?.serve(route.projectId,host,req,res,url.pathname))return
+      let headers={}
+      if(route.preview){
+        const access=this.previewAccess?.(route.id,req,res,url)
+        if(access===null)return
+        check(access,'Preview requires authorization')
+        headers={cookie:(req.headers.cookie||'').split(';').filter(cookie=>!cookie.trim().startsWith('__Host-atlas_preview=')).join(';')}
+      }else if(this.analytics?.serve(route.projectId,host,req,res,url.pathname))return
       if(route.domain&&req.headers['x-forwarded-proto']==='https'&&route.domain.tlsStatus!=='issued'){
         route.domain.tlsStatus='issued';this.save(db)
       }
       const {node,id}=route
+      if(!resumed&&this.efficiency&&!this.efficiency.observe(route.projectId,id,res,route.limited))return
+      if(!node){
+        if(resumed||this.inFlight?.get(id)>=24){res.writeHead(503,{'Retry-After':'10'});return res.end()}
+        this.trackRequest(id,res)
+        return this.efficiency.wake(id).then(ok=>{
+          if(res.destroyed)return
+          const next=this.route(db,host)
+          if(ok&&next?.id===id&&next.projectId===route.projectId)return this.edge(db,req,res,true)
+          res.writeHead(503,{'Retry-After':'10'});res.end('App starting or waiting for capacity. Please retry.')
+        }).catch(()=>{if(!res.headersSent)res.writeHead(503);res.end()})
+      }
+      if(!resumed)this.trackRequest(id,res)
+      if(node.staticSite)return this.efficiency.serve(id,url.pathname,req,res,route.preview?{'Cache-Control':'private, no-store','X-Robots-Tag':'noindex','Referrer-Policy':'no-referrer'}:{})
       proxy(req,res,{...this.agentConnection(node),
-        headers:{'x-atlas-instance':id}})
+        headers:{...headers,'x-atlas-instance':id}},route.preview?{'cache-control':'private, no-store','x-robots-tag':'noindex','referrer-policy':'no-referrer'}:{})
     }catch{res.writeHead(404);res.end()}
   }
 }

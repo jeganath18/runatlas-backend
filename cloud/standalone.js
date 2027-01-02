@@ -11,15 +11,21 @@ function instances(e){
     check(/^i-[a-f0-9]{17}$/.test(name),'Set '+key)
     check(e.AWS_REGION==='ap-south-1','Set AWS_REGION to ap-south-1')
     pools.push({id:'aws-'+arch,provider:'aws',arch,name,type,region:e.AWS_REGION,
-      price:rate+0.005,min:arch==='arm64'?1:0,max:1})
+      managed:arch==='amd64'&&e.ATLAS_MANAGE_X86==='true',price:rate+0.005,min:arch==='arm64'?1:0,max:1})
   }
   check(!pools.length||pools[0].arch==='arm64','Set AWS_ARM64_INSTANCE_ID')
+  const workers=(e.AWS_ARM64_WORKER_IDS||'').split(',').map(x=>x.trim()).filter(Boolean)
+  check(!workers.length||pools.length&&workers.length<=8,'Configure a primary and up to eight workers')
+  for(const name of workers){
+    check(/^i-[a-f0-9]{17}$/.test(name),'Invalid ARM worker ID')
+    pools.push({...pools[0],name,id:'aws-arm64-'+name,min:0,managed:e.ATLAS_MANAGE_ARM_WORKERS==='true'})
+  }
   return pools
 }
 class Standalone {
   constructor(pool,config){
     this.pool=pool
-    this.write=config.write&&pool.arch==='amd64'
+    this.write=config.write&&pool.managed===true&&pool.min===0
     this.client=config.client||new EC2Client({region:pool.region,maxAttempts:2})
   }
   async describe(){

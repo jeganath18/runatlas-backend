@@ -5,6 +5,7 @@ const checkoutPath='/billing/razorpay/checkout'
 const webhookPath='/billing/razorpay/webhook'
 const lifetime=30*60*1000
 const pending=o=>o.state==='pending'
+const planOf=order=>order.plan||'monthly'
 const terminal=new Set(['paid','expired','cancelled'])
 
 function validSignature(raw,signature,secret){
@@ -19,11 +20,18 @@ function gateway({db,save,pricing,hasRoom,grant,production,canTest=()=>false,env
   const international=enabled&&env.RAZORPAY_INTERNATIONAL==='true'
   const ledger=testMode?'gatewaySandboxOrders':'gatewayOrders'
   const orders=()=>db[ledger]||[]
-  const open=()=>orders().find(pending)
+  const open=owner=>orders().find(o=>o.owner===owner&&pending(o))
   const hasManualPayment=owner=>!testMode&&db.payments?.some(o=>o.owner===owner&&o.state==='pending')
   const eligible=owner=>enabled&&(!testMode||canTest(owner))
   const capacity=owner=>testMode||hasRoom(owner)
-  const publicOrder=o=>({currency:o.currency,amount:o.amount,state:o.state})
+  const publicOrder=o=>({currency:o.currency,amount:o.amount,state:o.state,...(o.plan&&{plan:o.plan})})
+  const previouslyPaid=owner=>orders().some(o=>o.owner===owner&&o.state==='approved')||
+    (!testMode&&((db.subscriptions?.[owner]||0)>0||db.payments?.some(o=>o.owner===owner&&o.state==='approved')))
+  function priceFor(owner,plan,existing=open(owner)){
+    if(existing?.owner===owner&&planOf(existing)===plan)return existing.amount/100
+    if(plan==='yearly')return pricing.amountYearlyUsd
+    return !previouslyPaid(owner)&&(pricing.amountIntroUsd??0)>0?pricing.amountIntroUsd:pricing.amountUsd
+  }
   async function request(resource,body){
     const result=await fetcher('https://api.razorpay.com/v1/payment_links'+resource,{
       method:body?'POST':'GET',redirect:'error',signal:AbortSignal.timeout(10000),
@@ -45,7 +53,7 @@ function gateway({db,save,pricing,hasRoom,grant,production,canTest=()=>false,env
     }
     if(link.status==='paid'){
       check(link.amount_paid===order.amount,'Payment total does not match checkout')
-      if(!testMode)grant(order.owner)
+      if(!testMode)grant(order.owner,planOf(order))
       order.state='approved'
       order.confirmedAt=Date.now()
     } else if(terminal.has(link.status)){
@@ -56,23 +64,36 @@ function gateway({db,save,pricing,hasRoom,grant,production,canTest=()=>false,env
   }
   let updating=false
   async function sync(){
-    const order=open()
-    if(!enabled||!order||updating)return
+    if(!enabled||updating)return
     updating=true
+    let failure
     try{
-      const link=order.linkId?await request('/'+order.linkId):
-        (await request('?reference_id='+encodeURIComponent(order.id))).payment_links.find(item=>item.reference_id===order.id)
-      if(link)accept(order,link)
-      else if(pending(order)&&Date.now()>order.expiresAt+60000){order.state='expired';save()}
+      for(const order of orders().filter(pending)){
+        try{
+          const link=order.linkId?await request('/'+order.linkId):
+            (await request('?reference_id='+encodeURIComponent(order.id))).payment_links.find(item=>item.reference_id===order.id)
+          if(link)accept(order,link)
+          else if(pending(order)&&Date.now()>order.expiresAt+60000){order.state='expired';save()}
+        }catch(error){failure??=error}
+      }
+      if(failure)throw failure
     }finally{updating=false}
   }
-  async function checkout(owner,currency){
-    check(eligible(owner)&&(currency==='INR'||currency==='USD'&&international),'This payment method is unavailable')
-    const existing=open()
-    if(existing?.owner===owner&&existing.currency===currency&&existing.url&&existing.expiresAt>Date.now())return existing.url
+  async function checkout(owner,currency='USD',plan='monthly'){
+    check(['monthly','yearly'].includes(plan),'Choose Monthly or Yearly')
+    const yearly=plan==='yearly'
+    const existing=open(owner)
+    const price=priceFor(owner,plan,existing)
+    check(currency==='USD','Checkout is available in USD only')
+    check(Number.isSafeInteger(price)&&price>0,'This plan is unavailable')
+    check(eligible(owner)&&international,'This payment method is unavailable')
+    if(existing?.owner===owner){
+      check(planOf(existing)===plan&&existing.currency===currency,'Complete the open checkout or wait for it to expire before switching plans or currency.')
+      if(existing.url&&existing.expiresAt>Date.now())return existing.url
+    }
     check(!existing&&capacity(owner)&&!hasManualPayment(owner),'No checkout capacity available. Try again later.')
     check(orders().filter(o=>o.owner===owner&&o.createdAt>Date.now()-3600000).length<5,'Checkout limit reached. Try again later.')
-    const order={id:randomUUID(),owner,currency,amount:100*(currency==='INR'?pricing.amount:pricing.amountUsd),
+    const order={id:randomUUID(),owner,currency,amount:100*price,...(yearly&&{plan}),
       state:'pending',createdAt:Date.now(),expiresAt:Date.now()+lifetime}
     db[ledger]??=[]
     db[ledger].push(order)
@@ -80,7 +101,7 @@ function gateway({db,save,pricing,hasRoom,grant,production,canTest=()=>false,env
     try{
       const link=await request('',{
         amount:order.amount,currency,reference_id:order.id,expire_by:Math.floor(order.expiresAt/1000),
-        accept_partial:false,description:'RunAtlas Monthly access',notify:{sms:false,email:false},
+        accept_partial:false,description:yearly?'RunAtlas Yearly access':price<pricing.amountUsd?'RunAtlas first month':'RunAtlas Monthly access',notify:{sms:false,email:false},
         ...(production?{callback_url:'https://app.runatlas.tech/pricing',callback_method:'get'}:{})
       })
       accept(order,link)
@@ -106,7 +127,8 @@ function gateway({db,save,pricing,hasRoom,grant,production,canTest=()=>false,env
   }
   return {checkout,handleWebhook,sync,live:enabled&&!testMode,testEligible:owner=>testMode&&eligible(owner),status:owner=>({
     enabled:eligible(owner),international:eligible(owner)&&international,test:eligible(owner)&&testMode,
-    available:eligible(owner)&&(open()?open().owner===owner:capacity(owner)&&!hasManualPayment(owner)),
+    monthlyCheckoutUsd:priceFor(owner,'monthly'),yearlyCheckoutUsd:priceFor(owner,'yearly'),
+    available:eligible(owner)&&(!!open(owner)||capacity(owner)&&!hasManualPayment(owner)),
     last:orders().filter(o=>o.owner===owner).slice(-1).map(publicOrder)[0]||null
   })}
 }

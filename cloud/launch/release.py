@@ -38,7 +38,7 @@ def bundle():
             for k in ['ATLAS_MODE','AWS_REGION','AWS_ARM64_INSTANCE_ID','ATLAS_TRUSTED_USERS','ATLAS_BASE_DOMAIN','ATLAS_BUILDER','ATLAS_CONTROL_IP','GITHUB_CLIENT_ID','GITHUB_CLIENT_SECRET']:
                 if not env.get(k) or not re.fullmatch(r'[a-zA-Z0-9_.,-]+',env[k]):raise ValueError('Check '+k)
                 values[k]=env[k]
-            for k in ('ATLAS_PUBLIC','ATLAS_PRICE_INR','ATLAS_UPI_ID','ATLAS_PAYEE','ATLAS_SALES_EMAIL'):
+            for k in ('ATLAS_PUBLIC','ATLAS_PRICE_YEARLY_USD','ATLAS_SALES_EMAIL'):
                 if env.get(k):
                     if not re.fullmatch(r'[a-zA-Z0-9 _.@+-]+',env[k]):raise ValueError(k)
                     values[k]=env[k]
@@ -63,7 +63,7 @@ def bundle():
             add(root/('local/templates/'+name),'cedar/local/templates/'+name)
         for folder in ['','cloud/']:
             for name in ['package.json','package-lock.json']:add(root/(folder+name),'cedar/'+folder+name)
-        for folder,names in [('local','server github github-app manifest workflow domains oauth plan provider worker sessions runtime-env auto-build one-click action-identity'),('cloud','start agent analytics architecture build cli config control domains providers images plans published razorpay readiness scheduler standalone transport')]:
+        for folder,names in [('local','server insights feedback notifications github github-app discovery pr-previews repository-access login-policy manifest workflow domains oauth plan provider worker sessions runtime-env auto-build one-click action-identity push-deploy admin releases mcp'),('cloud','start efficiency agent analytics backups resource-metrics reliability recovery egress architecture build cli config control domains providers images plans published razorpay readiness scheduler standalone transport')]:
             for name in names.split():
                 path=folder+'/'+name+'.js'
                 add(root/path,'cedar/'+path)
@@ -72,7 +72,12 @@ def bundle():
     print('Release packaged:',(working/'release.tgz').stat().st_size,'bytes',flush=True)
 def add_site(tar):
     site=root.parent/'launchpad-console/dist'
-    paths=[site/name for name in ('index.html','console.html','runatlas-white.png','runatlas-black.png','favicon-white.png','favicon-black.png','runatlas-social.png','robots.txt','sitemap.xml','docs/index.html','compare/index.html')]
+    paths=[site/name for name in ('index.html','console.html','runatlas-white.png','runatlas-black.png','favicon-white.png','favicon-black.png','runatlas-social.png','robots.txt','sitemap.xml','docs/index.html','compare/index.html','deploy-app/index.html','vercel-alternative/index.html')]
+    for name in re.findall(r'<loc>https://runatlas[.]tech/([a-z0-9-]+[.]html)</loc>',(site/'sitemap.xml').read_text()):
+        paths.append(site/name)
+        starter=re.search(r'href="/(atlas-[a-z0-9-]+[.]zip)"',(site/name).read_text())
+        if not starter:raise ValueError('Missing starter for '+name)
+        paths.append(site/starter[1])
     paths.extend(path for path in (site/'assets').iterdir() if path.suffix in ('.css','.js'))
     for path in paths:
         if path.is_symlink() or not path.is_file():raise ValueError(path)
@@ -97,20 +102,45 @@ cat transfer.pem""")
     with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
         list(pool.map(send,range(0,len(payload),30000)))
     print('Transfer complete, verifying and installing',flush=True)
-    install = """site_root=/opt/atlas/caddy/site
-test -f "$site_root/index.html"
-install -m 644 "$site_root/index.html" index.previous.html
-install -d -m 755 "$site_root/assets"
-install -m 644 site/assets/* "$site_root/assets/"
-install -d -m 755 "$site_root/docs" "$site_root/compare"
-install -m 644 site/docs/index.html "$site_root/docs/.index.next"
-mv "$site_root/docs/.index.next" "$site_root/docs/index.html"
-install -m 644 site/compare/index.html "$site_root/compare/.index.next"
-mv "$site_root/compare/.index.next" "$site_root/compare/index.html"
-install -m 644 site/console.html "$site_root/console.html"
-install -m 644 site/*.png site/robots.txt site/sitemap.xml "$site_root/"
-install -m 644 site/index.html "$site_root/.index.next"
-mv "$site_root/.index.next" "$site_root/index.html"
+    install = """bash -e <<'PUBLISH'
+root=/opt/atlas/caddy/site
+test -f "$root/index.html"
+mkdir previous
+pages=(site/*.zip site/*/index.html site/*.html site/*.png site/robots.txt site/sitemap.xml)
+for file in "${pages[@]}"; do
+  path=${file#site/}
+  if [[ -f "$root/$path" ]]; then install -D -m 644 "$root/$path" "previous/$path"; fi
+done
+rollback() {
+  for file in "${pages[@]}"; do
+    path=${file#site/}
+    if [[ -f "previous/$path" ]]; then
+      install -m 644 "previous/$path" "$root/$path"
+    elif cmp -s "$file" "$root/$path"; then
+      rm -f "$root/$path"
+    fi
+  done
+}
+trap rollback ERR
+install -m 644 site/assets/* "$root/assets/"
+for file in "${pages[@]}"; do
+  path=${file#site/}
+  install -d -m 755 "$root/$(dirname "$path")"
+  install -m 644 "$file" "$root/$path.next"
+  mv "$root/$path.next" "$root/$path"
+done
+for file in "${pages[@]}" site/assets/*; do
+  path=${file#site/}
+  host=runatlas.tech
+  case "$path" in
+    console.html) host=app.runatlas.tech; path=repositories ;;
+    *index.html) path=${path%index.html} ;;
+  esac
+  curl -fsS --max-time 15 --resolve "$host:443:127.0.0.1" "https://$host/$path" -o live
+  cmp "$file" live
+done
+curl -fsS --max-time 15 --resolve api.runatlas.tech:443:127.0.0.1 https://api.runatlas.tech/healthz -o health.json
+PUBLISH
 echo 'Frontend published'""" if options.frontend_only else """trap 'rm -f controller.env agent.env ca.key control.key agent.key' EXIT
 bash install.sh full"""
     print(remote(f"""cd {stage}

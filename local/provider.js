@@ -133,7 +133,9 @@ class LocalComputeProvider {
     const name='atlas-'+job.id
     const platform='linux/'+info.architecture
     change('DEPLOYING')
-    await docker('network','create',...(cloud?['--internal']:[]),'--label','atlas.local='+job.id,name)
+    const egress = cloud && info.publicEgress
+    const network = egress ? require('../cloud/egress').networkArgs(job.id) : cloud ? ['--internal'] : []
+    await docker('network','create',...network,'--label','atlas.local='+job.id,name)
     const qemu=cloud&&info.qemu
     const emulator='/usr/bin/qemu-x86_64-static'
     let envDir,envFile
@@ -149,7 +151,8 @@ class LocalComputeProvider {
         ...(cloud&&info.cpu===330?['--read-only','--tmpfs','/tmp:rw,nosuid,nodev,noexec,size=64m,mode=1777']:[]),
         '--memory-swap',info.memory+'m','--pids-limit','128','--restart','no','--cap-drop','ALL',
         '--security-opt','no-new-privileges','--log-opt','max-size=2m','--log-opt','max-file=2',
-        ...(cloud?[]:['-p','127.0.0.1::'+info.port]),...(envFile?['--env-file',envFile]:[]),'-e','PORT='+info.port,'-e','SERVER_PORT='+info.port,
+        ...(cloud?[]:['-p','127.0.0.1::'+info.port]),
+        ...(egress?['--mount','type=bind,src='+require('../cloud/egress').resolver+',dst=/etc/resolv.conf,readonly']:[]),...(envFile?['--env-file',envFile]:[]),'-e','PORT='+info.port,'-e','SERVER_PORT='+info.port,
         ...(qemu?['--mount','type=bind,src='+emulator+',dst=/atlas-qemu,readonly','--entrypoint','/atlas-qemu']:[]),
         job.image,...(qemu||[]))
     }finally{
